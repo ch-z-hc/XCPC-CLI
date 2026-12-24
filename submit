@@ -144,6 +144,23 @@ EXT_LANG_PREFER = {
     ".hs": ["haskell"],
 }
 
+LANG_ALIAS_PREFER = {
+    "cpp": EXT_LANG_PREFER[".cpp"],
+    "c++": EXT_LANG_PREFER[".cpp"],
+    "cc": EXT_LANG_PREFER[".cpp"],
+    "cxx": EXT_LANG_PREFER[".cpp"],
+    "c": ["c11", "c99", "gnugccc", "gcc", "c"],
+    "py": EXT_LANG_PREFER[".py"],
+    "py3": ["python3", "cpython", "pypy3", "python"],
+    "pypy": ["pypy3", "pypy"],
+    "java": EXT_LANG_PREFER[".java"],
+    "kt": EXT_LANG_PREFER[".kt"],
+    "rs": EXT_LANG_PREFER[".rs"],
+    "pas": EXT_LANG_PREFER[".pas"],
+    "rb": EXT_LANG_PREFER[".rb"],
+    "hs": EXT_LANG_PREFER[".hs"],
+}
+
 # QOJ judge language values (same as the working hikariyo gist).
 DEFAULT_QOJ_LANGS = [
     ("C++20", "C++ 20"),
@@ -1342,6 +1359,38 @@ def collect_language_options(page: str) -> Tuple[str, List[Tuple[str, str]]]:
     return "answer_answer_language", []
 
 
+def _rank_language_options(
+    options: List[Tuple[str, str]],
+    prefer: List[str],
+    *,
+    require_cpp: bool = False,
+    forbid_cpp: bool = False,
+) -> Optional[str]:
+    ranked: List[Tuple[int, int, str]] = []
+    for value, label in options:
+        blob = norm_lang(f"{label} {value}")
+        if forbid_cpp and "c++" in blob:
+            continue
+        score = 10_000
+        for i, pref in enumerate(prefer):
+            if pref == blob or blob.startswith(pref) or pref in blob:
+                score = i
+                break
+        if require_cpp and "c++" not in blob:
+            score += 5_000
+        ver = 0
+        vm = re.search(r"(\d+)\.(\d+)", label or "")
+        if vm:
+            ver = -(int(vm.group(1)) * 100 + int(vm.group(2)))
+        ranked.append((score, ver, value))
+    if not ranked:
+        return None
+    ranked.sort()
+    if ranked[0][0] >= 10_000:
+        return None
+    return ranked[0][2]
+
+
 def pick_language(options: List[Tuple[str, str]], suffix: str, explicit: Optional[str] = None) -> str:
     if not options:
         die("题目页没有语言选项，可能未登录或没有提交表单")
@@ -1352,31 +1401,33 @@ def pick_language(options: List[Tuple[str, str]], suffix: str, explicit: Optiona
         options = cleaned
     if explicit:
         want = norm_lang(explicit)
+        if want in LANG_ALIAS_PREFER:
+            picked = _rank_language_options(
+                options,
+                LANG_ALIAS_PREFER[want],
+                require_cpp=want in {"cpp", "c++", "cc", "cxx"},
+                forbid_cpp=want == "c",
+            )
+            if picked is not None:
+                return picked
+        want_norm = re.sub(r"^cpp(?=\d)", "c++", want)
         for value, label in options:
             blob = norm_lang(f"{value} {label}")
-            if want in (norm_lang(value), norm_lang(label), blob) or want in blob:
+            if want_norm in (norm_lang(value), norm_lang(label), blob) or want_norm in blob:
                 return value
         names = ", ".join(f"{v} ({l})" if l != v else v for v, l in options)
         die(f"找不到语言 {explicit!r}。可选: {names}")
     prefer = EXT_LANG_PREFER.get(suffix.lower(), [])
     cpp_file = suffix.lower() in {".cpp", ".cc", ".cxx", ".c++"}
-    ranked: List[Tuple[int, int, str]] = []
-    for value, label in options:
-        blob = norm_lang(f"{label} {value}")
-        score = 10_000
-        for i, pref in enumerate(prefer):
-            if pref == blob or blob.startswith(pref) or pref in blob:
-                score = i
-                break
-        if cpp_file and "c++" not in blob:
-            score += 5_000
-        ver = 0
-        vm = re.search(r"(\d+)\.(\d+)", label or "")
-        if vm:
-            ver = -(int(vm.group(1)) * 100 + int(vm.group(2)))
-        ranked.append((score, ver, value))
-    ranked.sort()
-    return ranked[0][2]
+    picked = _rank_language_options(
+        options,
+        prefer,
+        require_cpp=cpp_file,
+        forbid_cpp=suffix.lower() == ".c",
+    )
+    if picked is not None:
+        return picked
+    return options[0][0]
 
 
 def language_label(options: List[Tuple[str, str]], value: str) -> str:
@@ -4862,6 +4913,51 @@ def looks_like_submit_target(arg: str) -> bool:
     return False
 
 
+def _build_submit_parser() -> argparse.ArgumentParser:
+    sp = argparse.ArgumentParser(prog="submit")
+    sp.add_argument("file")
+    sp.add_argument("-p", "--problem", default=None, help="题号，如 A")
+    sp.add_argument("-l", "--lang", "--language", dest="lang", default=None, help="语言，如 C++20 或 cpp")
+    sp.add_argument("-c", "--contest", default=None, help="比赛 UID")
+    sp.add_argument("-y", "--yes", action="store_true", help="不询问，直接提交")
+    sp.add_argument("-n", "--no-wait", action="store_true", help="提交后不等待结果")
+    sp.add_argument("--wait", type=int, default=300)
+    sp.add_argument("--dry-run", action="store_true")
+    return sp
+
+
+def _is_submit_invocation(argv: List[str]) -> bool:
+    if not argv:
+        return False
+    if looks_like_submit_target(argv[0]):
+        return True
+    value_flags = {"-p", "--problem", "-l", "--lang", "--language", "-c", "--contest", "--wait"}
+    long_value_prefixes = ("--problem=", "--lang=", "--language=", "--contest=", "--wait=")
+    short_value_prefixes = ("-p", "-l", "-c")
+    bool_flags = {"-y", "--yes", "-n", "--no-wait", "--dry-run"}
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--":
+            return i + 1 < len(argv)
+        if tok in value_flags:
+            i += 2
+            continue
+        if tok.startswith(long_value_prefixes):
+            i += 1
+            continue
+        if tok in bool_flags or (tok.startswith("-") and not tok.startswith("--") and len(tok) > 1 and set(tok[1:]) <= {"y", "n"}):
+            i += 1
+            continue
+        if tok.startswith(short_value_prefixes) and len(tok) > 2:
+            i += 1
+            continue
+        if tok.startswith("-"):
+            return False
+        return looks_like_submit_target(tok)
+    return False
+
+
 def main(argv: Optional[List[str]] = None) -> None:
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
@@ -4878,17 +4974,8 @@ def main(argv: Optional[List[str]] = None) -> None:
         cmd_print(argv[1:])
         return
 
-    if looks_like_submit_target(argv[0]):
-        sp = argparse.ArgumentParser(prog="submit")
-        sp.add_argument("file")
-        sp.add_argument("-p", "--problem", default=None, help="题号，如 A")
-        sp.add_argument("-l", "--lang", default=None, help="语言，如 C++20")
-        sp.add_argument("-c", "--contest", default=None, help="比赛 UID")
-        sp.add_argument("-y", "--yes", action="store_true", help="不询问，直接提交")
-        sp.add_argument("-n", "--no-wait", action="store_true", help="提交后不等待结果")
-        sp.add_argument("--wait", type=int, default=300)
-        sp.add_argument("--dry-run", action="store_true")
-        args = sp.parse_args(argv)
+    if _is_submit_invocation(argv):
+        args = _build_submit_parser().parse_args(argv)
         args.debug = debug
         cmd_submit(args)
         return
@@ -4909,16 +4996,8 @@ def main(argv: Optional[List[str]] = None) -> None:
         template = "--template" in rest
         rest = [a for a in rest if a != "--template"]
         bind_contest(uid, site=resolve_site(alias), kind=kind, template=template, debug=debug)
-        if rest and looks_like_submit_target(rest[0]):
-            sp = argparse.ArgumentParser(prog="submit")
-            sp.add_argument("file")
-            sp.add_argument("-p", "--problem", default=None)
-            sp.add_argument("-l", "--lang", default=None)
-            sp.add_argument("-y", "--yes", action="store_true")
-            sp.add_argument("-n", "--no-wait", action="store_true")
-            sp.add_argument("--wait", type=int, default=300)
-            sp.add_argument("--dry-run", action="store_true")
-            args = sp.parse_args(rest)
+        if _is_submit_invocation(rest):
+            args = _build_submit_parser().parse_args(rest)
             args.debug = debug
             args.contest = None
             cmd_submit(args)
@@ -4930,16 +5009,8 @@ def main(argv: Optional[List[str]] = None) -> None:
         template = "--template" in rest
         rest = [a for a in rest if a != "--template"]
         bind_contest(uid, template=template, debug=debug)
-        if rest and looks_like_submit_target(rest[0]):
-            sp = argparse.ArgumentParser(prog="submit")
-            sp.add_argument("file")
-            sp.add_argument("-p", "--problem", default=None)
-            sp.add_argument("-l", "--lang", default=None)
-            sp.add_argument("-y", "--yes", action="store_true")
-            sp.add_argument("-n", "--no-wait", action="store_true")
-            sp.add_argument("--wait", type=int, default=300)
-            sp.add_argument("--dry-run", action="store_true")
-            args = sp.parse_args(rest)
+        if _is_submit_invocation(rest):
+            args = _build_submit_parser().parse_args(rest)
             args.debug = debug
             args.contest = None
             cmd_submit(args)

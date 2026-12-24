@@ -64,11 +64,12 @@ submit init https://training.qoj.ac/contest/1234
 submit a.cpp
 submit b.cpp --lang C++23
 submit sol.cpp -p D
+submit -p D -l cpp -y sol.cpp   # 兼容 DOMjudge 选项前置与 --language / 语言简写
 submit a.cpp -y
 ```
 
 - 题号取文件名前缀：`a.cpp` → A，`c.py` → C；Codeforces 的 easy / hard 分题中，`c1.cpp` 交 C1（无 C1 时交 C），`c2.cpp` 同理。
-- `.cpp` / `.cc` 默认 C++20（Codeforces 对应 GNU G++20，不会误选 GNU GCC C），`.py` 默认 PyPy3，可用 `--lang` 覆盖。
+- `.cpp` / `.cc` 默认 C++20（Codeforces 对应 GNU G++20，不会误选 GNU GCC C），`.py` 默认 PyPy3，可用 `-l` / `--lang` / `--language` 覆盖（兼容 `cpp`、`cpp23`、`c`、`py`、`py3`、`pypy`、`java`、`kt`、`rs` 等简写），选项写在文件名前后均可。
 - 提交前会提示比赛名、题目、文件、语言以及文件是否可能为旧代码；Codeforces 在发送代码前还会校验目标页路径、登录账号、CSRF token 与提交表单，避免误发到首页或登录页。
 - 提交成功后默认自动轮询评测状态（`PENDING`、`JUDGING`、`AC`、`WA`、`TLE` 等），默认最多等待 300 秒；按 Ctrl+C 只停止等待，不取消提交。
 

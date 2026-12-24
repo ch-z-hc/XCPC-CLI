@@ -75,6 +75,41 @@ class RegressionTests(unittest.TestCase):
             ns['main'](['print', 'a.cpp', '-Preview'])
         printer.assert_called_once_with(['a.cpp', '-Preview'])
 
+    def test_domjudge_style_options_before_filename(self):
+        cases = [
+            (['-p', 'D', 'sol.cpp'], {'file': 'sol.cpp', 'problem': 'D', 'lang': None, 'yes': False}),
+            (['-y', '-l', 'cpp', 'a.cpp'], {'file': 'a.cpp', 'problem': None, 'lang': 'cpp', 'yes': True}),
+            (['--language=py3', '-yn', '-pB', 'sol.py'], {'file': 'sol.py', 'problem': 'B', 'lang': 'py3', 'yes': True, 'no_wait': True}),
+            (['-c', '2044', '--problem=C1', 'c1.cpp'], {'file': 'c1.cpp', 'problem': 'C1', 'contest': '2044'}),
+        ]
+        for argv, expected in cases:
+            with self.subTest(argv=argv):
+                submit_mock = Mock()
+                with patch.dict(g, cmd_submit=submit_mock):
+                    ns['main'](argv)
+                submit_mock.assert_called_once()
+                parsed = submit_mock.call_args.args[0]
+                for key, val in expected.items():
+                    self.assertEqual(getattr(parsed, key), val)
+        self.assertFalse(ns['_is_submit_invocation'](['--version']))
+        self.assertFalse(ns['_is_submit_invocation'](['-y', 'status']))
+
+    def test_domjudge_language_aliases(self):
+        qoj = ns['DEFAULT_QOJ_LANGS']
+        cf = ns['DEFAULT_CF_LANGS']
+        self.assertEqual(ns['pick_language'](qoj, '.cpp', 'cpp'), 'C++20')
+        self.assertEqual(ns['pick_language'](cf, '.cpp', 'cpp'), '89')
+        self.assertEqual(ns['pick_language'](qoj, '.cpp', 'cpp23'), 'C++23')
+        self.assertEqual(ns['pick_language'](cf, '.cpp', 'cpp23'), '91')
+        self.assertEqual(ns['pick_language'](qoj, '.c', 'c'), 'C11')
+        self.assertEqual(ns['pick_language'](cf, '.c', 'c'), '43')
+        self.assertEqual(ns['pick_language'](qoj, '.py', 'py3'), 'Python3')
+        self.assertEqual(ns['pick_language'](cf, '.py', 'py3'), '31')
+        self.assertEqual(ns['pick_language'](qoj, '.py', 'pypy'), 'PyPy3')
+        self.assertEqual(ns['pick_language'](qoj, '.java', 'java'), 'Java21')
+        self.assertEqual(ns['pick_language'](qoj, '.kt', 'kt'), 'Kotlin')
+        self.assertEqual(ns['pick_language'](qoj, '.rs', 'rs'), 'Rust')
+
     def test_should_copy_self_skips_windows_global_install(self):
         with patch.object(ns['os'], 'name', 'nt'), patch.dict(os.environ, {'XCPC_CLI_ROOT': r'D:\XCPC-CLI'}):
             self.assertFalse(ns['_should_copy_self']())
