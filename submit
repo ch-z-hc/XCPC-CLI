@@ -2683,27 +2683,35 @@ def _wait_debug_port(port: int, proc: subprocess.Popen, seconds: float = 20) -> 
 def _browser_binaries() -> List[Tuple[str, str]]:
     found: List[Tuple[str, str]] = []
     seen = set()
-    firefox_paths = [
-        "/usr/lib/firefox-esr/firefox",
-        "/usr/lib/firefox/firefox",
-        "/usr/bin/firefox-esr",
-        "/usr/bin/firefox",
-        _which("firefox-esr"),
-        _which("firefox"),
-    ]
-    chrome_paths = [
-        _which("chromium"),
-        _which("chromium-browser"),
-        _which("google-chrome-stable"),
-        _which("google-chrome"),
-        "/usr/bin/chromium",
-        "/usr/bin/chromium-browser",
-    ]
     if os.name == "nt":
         win_roots = [root for key in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA") if (root := os.environ.get(key))]
-        chrome_paths.extend(str(Path(root) / "Google" / "Chrome" / "Application" / "chrome.exe") for root in win_roots)
-        chrome_paths.extend(str(Path(root) / "Microsoft" / "Edge" / "Application" / "msedge.exe") for root in win_roots)
-        firefox_paths.extend(str(Path(root) / "Mozilla Firefox" / "firefox.exe") for root in win_roots)
+        chrome_paths = [
+            *(str(Path(root) / "Google" / "Chrome" / "Application" / "chrome.exe") for root in win_roots),
+            *(str(Path(root) / "Microsoft" / "Edge" / "Application" / "msedge.exe") for root in win_roots),
+            _which("chrome"),
+            _which("msedge"),
+        ]
+        firefox_paths = [
+            *(str(Path(root) / "Mozilla Firefox" / "firefox.exe") for root in win_roots),
+            _which("firefox"),
+        ]
+    else:
+        firefox_paths = [
+            "/usr/lib/firefox-esr/firefox",
+            "/usr/lib/firefox/firefox",
+            "/usr/bin/firefox-esr",
+            "/usr/bin/firefox",
+            _which("firefox-esr"),
+            _which("firefox"),
+        ]
+        chrome_paths = [
+            _which("chromium"),
+            _which("chromium-browser"),
+            _which("google-chrome-stable"),
+            _which("google-chrome"),
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+        ]
     ranked_firefox: List[Tuple[int, str, str]] = []
     for path in firefox_paths:
         if not path:
