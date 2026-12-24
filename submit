@@ -1,0 +1,5177 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""XCPC-style command-line submit plugin for QOJ (qoj.ac).
+
+Usage during a contest:
+  ./submit a.cpp      submit problem A
+  ./submit b.cpp      submit problem B
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import getpass
+import gzip
+import hashlib
+import hmac
+import html as htmlmod
+import http.client
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import sqlite3
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from http.client import HTTPMessage, IncompleteRead, RemoteDisconnected
+from http.cookies import SimpleCookie
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Tuple
+from urllib.error import URLError
+from urllib.parse import urlencode, urljoin, urlparse, urlunparse, parse_qsl, unquote
+from urllib.request import ProxyHandler, build_opener, getproxies, proxy_bypass, urlopen
+
+
+def _venv_python_candidates() -> List[Path]:
+    bin_dir = "Scripts" if os.name == "nt" else "bin"
+    names = ("python.exe", "python") if os.name == "nt" else ("python", "python3")
+    roots: List[Path] = []
+    env = os.environ.get("QOJ_SUBMIT_VENV")
+    if env:
+        roots.append(Path(env))
+    data = os.environ.get("XDG_DATA_HOME")
+    if data:
+        roots.append(Path(data) / "qoj-xcpc" / "venv")
+    else:
+        roots.append(Path.home() / ".local" / "share" / "qoj-xcpc" / "venv")
+    roots.append(Path(__file__).resolve().parent / ".venv")
+    found: List[Path] = []
+    for root in roots:
+        for name in names:
+            found.append(root / bin_dir / name)
+    return found
+
+
+def _maybe_reexec_venv() -> None:
+    if os.environ.get("QOJ_SUBMIT_NOVENV"):
+        return
+    try:
+        current = Path(sys.executable).resolve()
+    except OSError:
+        current = Path(sys.executable)
+    for venv_py in _venv_python_candidates():
+        if not venv_py.is_file():
+            continue
+        try:
+            if venv_py.resolve() == current:
+                return
+        except OSError:
+            continue
+        os.execv(str(venv_py), [str(venv_py), str(Path(__file__).resolve()), *sys.argv[1:]])
+
+
+_maybe_reexec_venv()
+
+
+def _curl_cffi_install_hint() -> str:
+    installer = r"scripts\install.ps1" if os.name == "nt" else "./scripts/install.sh"
+    return (
+        f"  {sys.executable} -m pip install -U curl_cffi\n"
+        f"或到仓库目录重新运行: {installer}"
+    )
+
+
+VERSION = "1.2.0"
+APP_NAME = "qoj-xcpc"
+SUBMIT_CLI = "submit" if os.name == "nt" else "./submit"
+SUBMIT_PYTHON_CLI = "submit" if os.name == "nt" else "python3 submit"
+DEFAULT_SITE = "https://qoj.ac"
+CF_SITE = "https://codeforces.com"
+CONTEST_FILE = ".qoj.json"
+QOJ_SESSION_COOKIES = ("__Host-UOJSESSID", "UOJSESSID")
+QOJ_REMEMBER_COOKIES = ("__Host-UOJREMEMBER", "uoj_remember_token")
+SITE_ALIASES = {
+    "qoj": DEFAULT_SITE,
+    "cf": CF_SITE,
+    "codeforces": CF_SITE,
+}
+DEFAULT_UA = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+)
+
+EXT_CANDIDATES = [
+    ".cpp",
+    ".cc",
+    ".cxx",
+    ".c",
+    ".py",
+    ".java",
+    ".rs",
+    ".go",
+    ".kt",
+    ".pas",
+    ".d",
+    ".rb",
+    ".hs",
+]
+
+# Preferred language tokens (normalized) by file suffix.
+EXT_LANG_PREFER = {
+    ".cpp": ["c++20", "c++23", "c++17", "c++14", "c++11", "c++26", "c++98", "c++"],
+    ".cc": ["c++20", "c++23", "c++17", "c++14", "c++11", "c++26", "c++98", "c++"],
+    ".cxx": ["c++20", "c++23", "c++17", "c++14", "c++11", "c++26", "c++98", "c++"],
+    ".c++": ["c++20", "c++23", "c++17", "c++14", "c++11", "c++26", "c++98", "c++"],
+    ".c": ["c11", "c99", "c"],
+    ".py": ["pypy3", "pypy", "cpython", "python3", "python"],
+    ".java": ["java21", "java17", "java11", "java8", "java"],
+    ".rs": ["rust"],
+    ".go": ["go"],
+    ".kt": ["kotlin"],
+    ".pas": ["pascal"],
+    ".d": ["d"],
+    ".rb": ["ruby"],
+    ".hs": ["haskell"],
+}
+
+# QOJ judge language values (same as the working hikariyo gist).
+DEFAULT_QOJ_LANGS = [
+    ("C++20", "C++ 20"),
+    ("C++23", "C++ 23"),
+    ("C++17", "C++ 17"),
+    ("C++14", "C++ 14"),
+    ("C++11", "C++ 11"),
+    ("C++26", "C++ 26"),
+    ("C++98", "C++ 98"),
+    ("C11", "C 11"),
+    ("C99", "C 99"),
+    ("PyPy3", "Python 3 (PyPy 3.11)"),
+    ("Python3", "Python 3 (CPython 3.13)"),
+    ("Java21", "Java 21"),
+    ("Java17", "Java 17"),
+    ("Java11", "Java 11"),
+    ("Java8", "Java 8"),
+    ("Rust", "Rust"),
+    ("Go", "Go"),
+    ("Kotlin", "Kotlin"),
+    ("Pascal", "Pascal"),
+    ("D", "D"),
+    ("Ruby", "Ruby"),
+    ("Haskell", "Haskell"),
+]
+
+# Fallback Codeforces programTypeId values; the submit page list wins when present.
+DEFAULT_CF_LANGS = [
+    ("89", "GNU G++20 13.2 (64 bit, winlibs)"),
+    ("91", "GNU G++23 14.2 (64 bit, msys2)"),
+    ("73", "GNU G++20 11.2.0 (64 bit)"),
+    ("54", "GNU G++17 7.3.0"),
+    ("50", "GNU G++14 6.4.0"),
+    ("43", "GNU GCC C11 5.1.0"),
+    ("70", "PyPy 3.10 (64bit)"),
+    ("31", "Python 3"),
+    ("87", "Java 21 64bit"),
+]
+
+FINAL_VERDICTS = {
+    "accepted",
+    "wrong answer",
+    "compile error",
+    "compilation error",
+    "time limit exceeded",
+    "memory limit exceeded",
+    "output limit exceeded",
+    "runtime error",
+    "dangerous syscall",
+    "restricted function",
+    "system error",
+    "judgment failed",
+    "no output",
+    "partially correct",
+    "point",
+    "ac",
+    "wa",
+    "tle",
+    "mle",
+    "re",
+    "ce",
+    "ole",
+    "ok",
+    "编译错误",
+    "答案错误",
+    "时间超限",
+    "内存超限",
+    "运行错误",
+    "输出超限",
+    "正确",
+}
+
+PENDING_HINTS = (
+    "waiting",
+    "judging",
+    "pending",
+    "compiling",
+    "queue",
+    "等待",
+    "评测",
+    "编译中",
+    "排队",
+)
+
+CPP_TEMPLATE = """#include <bits/stdc++.h>
+using namespace std;
+
+int main() {
+    ios::sync_with_stdio(false);
+    cin.tie(nullptr);
+
+    return 0;
+}
+"""
+
+
+def color_enabled() -> bool:
+    if os.environ.get("NO_COLOR"):
+        return False
+    if os.environ.get("FORCE_COLOR"):
+        return True
+    return sys.stdout.isatty()
+
+
+def paint(text: str, code: str) -> str:
+    if not color_enabled():
+        return text
+    return f"\033[{code}m{text}\033[0m"
+
+
+def info(msg: str) -> None:
+    print(paint("[i] ", "36") + msg, flush=True)
+
+
+def ok(msg: str) -> None:
+    print(paint("[ok] ", "32") + msg, flush=True)
+
+
+def warn(msg: str) -> None:
+    print(paint("[!] ", "33") + msg, flush=True)
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(paint("[x] ", "31") + msg, file=sys.stderr, flush=True)
+    raise SystemExit(code)
+
+
+def verdict_color(text: str) -> str:
+    low = text.lower()
+    if any(x in low for x in ("accepted", "正确", "ac")) and "not" not in low:
+        return paint(text, "32;1")
+    if any(x in low for x in ("waiting", "judging", "pending", "等待", "评测", "排队")):
+        return paint(text, "33")
+    return paint(text, "31")
+
+
+def xdg_config_dir() -> Path:
+    if os.name == "nt":
+        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        return Path(base) / APP_NAME
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        return Path(xdg) / APP_NAME
+    return Path.home() / ".config" / APP_NAME
+
+
+def global_config_path() -> Path:
+    return xdg_config_dir() / "config.json"
+
+
+def find_contest_file(start: Optional[Path] = None) -> Optional[Path]:
+    cur = (start or Path.cwd()).resolve()
+    for path in [cur, *cur.parents]:
+        candidate = path / CONTEST_FILE
+        if candidate.is_file():
+            return candidate
+        if path.parent == path:
+            break
+    return None
+
+
+def load_json(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        die(f"找不到配置文件: {path}")
+    except json.JSONDecodeError as exc:
+        die(f"配置文件不是合法 JSON: {path} ({exc})")
+    return {}
+
+
+def save_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def load_global() -> dict:
+    path = global_config_path()
+    if not path.is_file():
+        return {}
+    return load_json(path)
+
+
+def save_global(data: dict) -> None:
+    save_json(global_config_path(), data)
+
+
+def strip_html(text: str) -> str:
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = htmlmod.unescape(text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def norm_lang(text: str) -> str:
+    text = htmlmod.unescape(text).lower()
+    text = re.sub(r"\([^)]*\)", "", text)
+    text = text.replace("g++", "c++")
+    return re.sub(r"[^a-z0-9+]+", "", text)
+
+
+def _cf_cookie_logged_in(cookie_header: str) -> bool:
+    names = cookie_names(cookie_header)
+    if names.get("X-User") or names.get("X-User-Sha1"):
+        return True
+    return bool(names.get("JSESSIONID") and names.get("39ce7"))
+
+
+def is_codeforces(site: str) -> bool:
+    host = (urlparse(site if "://" in (site or "") else f"https://{site}").hostname or site or "")
+    return "codeforces" in host.lower()
+
+
+def account_key(site: str) -> str:
+    raw = (site or "").strip()
+    if not raw:
+        return ""
+    if "://" not in raw:
+        raw = "https://" + raw
+    host = (urlparse(raw).hostname or raw).lower()
+    if host.startswith("www."):
+        host = host[4:]
+    return host
+
+
+def oj_label(site: str) -> str:
+    return "Codeforces" if is_codeforces(site) else "QOJ"
+
+
+def select_oj(name: str) -> str:
+    cfg = load_global()
+    site = resolve_site(name, cfg)
+    cfg["site"] = site
+    save_global(cfg)
+    ok(f"已选择 {oj_label(site)}  ({site})")
+    info(f"绑定比赛:  {SUBMIT_CLI} <比赛id>")
+    if is_codeforces(site):
+        info(f"Gym:           {SUBMIT_CLI} gym <比赛id>")
+    return site
+
+
+def cmd_oj(args: argparse.Namespace) -> None:
+    name = getattr(args, "name", None)
+    if not name:
+        cfg = load_global()
+        site = (cfg.get("site") or DEFAULT_SITE).rstrip("/")
+        ok(f"当前 OJ: {oj_label(site)}  ({site})")
+        info(f"切换:  {SUBMIT_CLI} qoj   或   {SUBMIT_CLI} cf")
+        return
+    select_oj(name)
+
+
+def resolve_site(raw: Optional[str], cfg: Optional[dict] = None) -> str:
+    text = (raw or "").strip().rstrip("/")
+    if not text:
+        return str((cfg or {}).get("site") or DEFAULT_SITE).rstrip("/")
+    alias = SITE_ALIASES.get(text.lower())
+    if alias:
+        return alias
+    if text.startswith("http://") or text.startswith("https://"):
+        return text
+    if "." in text:
+        return "https://" + text
+    die(f"未知 OJ: {raw}。可用 qoj / cf，或完整 URL")
+    raise AssertionError
+
+
+def get_account(cfg: dict, site: str) -> dict:
+    key = account_key(site)
+    acc = ((cfg.get("accounts") or {}).get(key) or {})
+    if isinstance(acc, dict) and acc.get("cookie"):
+        return dict(acc)
+    top = account_key(cfg.get("site") or DEFAULT_SITE)
+    if key == top and cfg.get("cookie"):
+        return {
+            "cookie": str(cfg.get("cookie") or ""),
+            "user_agent": str(cfg.get("user_agent") or ""),
+            "username": str(cfg.get("username") or ""),
+        }
+    return dict(acc) if isinstance(acc, dict) else {}
+
+
+def save_account(cfg: dict, site: str, cookie: str, ua: str, username: str) -> None:
+    key = account_key(site)
+    accounts = cfg.setdefault("accounts", {})
+    if not isinstance(accounts, dict):
+        accounts = {}
+        cfg["accounts"] = accounts
+    accounts[key] = {
+        "cookie": cookie,
+        "user_agent": ua,
+        "username": username,
+    }
+    cfg["site"] = site
+    if not is_codeforces(site):
+        cfg["cookie"] = cookie
+        cfg["user_agent"] = ua
+        cfg["username"] = username
+    save_global(cfg)
+
+
+def parse_cookie_input(raw: str) -> str:
+    """Accept a Cookie header, or a JSON object (including 请求 Cookie)."""
+    text = (raw or "").strip()
+    if text.lower().startswith("cookie:"):
+        text = text.split(":", 1)[1].strip()
+    if not text:
+        return ""
+    if text[0] in "{[":
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            die(f"Cookie JSON 解析失败: {exc}")
+        if isinstance(data, list):
+            pairs = []
+            for item in data:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("name") or "").strip()
+                if name and "value" in item and item.get("value") is not None:
+                    pairs.append(f"{name}={item['value']}")
+            if not pairs:
+                die("Cookie JSON 数组里没有 name/value")
+            return "; ".join(pairs)
+        if isinstance(data, dict) and len(data) == 1:
+            only = next(iter(data.values()))
+            if isinstance(only, dict) and any(
+                k in only
+                for k in (*QOJ_SESSION_COOKIES, *QOJ_REMEMBER_COOKIES, "cf_clearance", "uoj_username", "JSESSIONID")
+            ):
+                data = only
+        if not isinstance(data, dict):
+            die("Cookie JSON 需要是对象，例如 {\"JSESSIONID\": \"...\"}")
+        skip = {"请求 cookie", "request cookie", "cookie"}
+        pairs = []
+        for key, value in data.items():
+            if str(key).strip().lower() in skip:
+                continue
+            if value is None or isinstance(value, (dict, list)):
+                continue
+            pairs.append(f"{key}={value}")
+        if not pairs:
+            die("Cookie JSON 里没有可用的 Cookie 字段")
+        return "; ".join(pairs)
+    return text
+
+
+def cookie_names(header: str) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for part in header.split(";"):
+        part = part.strip()
+        if not part or "=" not in part:
+            continue
+        name, value = part.split("=", 1)
+        out[name.strip()] = value.strip()
+    return out
+
+
+def _network_error_kind(exc: BaseException) -> str:
+    parts = [str(exc)]
+    reason = getattr(exc, "reason", None)
+    if reason is not None:
+        parts.append(str(reason))
+    text = " ".join(parts).lower()
+    if "handshake" in text:
+        return "handshake"
+    if isinstance(exc, ssl.SSLError) or isinstance(reason, ssl.SSLError):
+        return "handshake"
+    if "ssl" in text and ("timed out" in text or "timeout" in text):
+        return "handshake"
+    if any(
+        s in text
+        for s in (
+            "timed out",
+            "timeout",
+            "deadline",
+            "temporarily",
+            "connection reset",
+            "connection aborted",
+            "broken pipe",
+            "unreachable",
+        )
+    ):
+        return "timeout"
+    return "other"
+
+
+class Client:
+    def __init__(self, site: str, cookie: str = "", user_agent: str = DEFAULT_UA, debug: bool = False):
+        self.site = site.rstrip("/")
+        self.user_agent = user_agent or DEFAULT_UA
+        self.debug = debug
+        self.cookies: Dict[str, str] = {}
+        self._conn: Optional[http.client.HTTPSConnection] = None
+        self._conn_host = ""
+        self._rebuild_opener()
+        if cookie:
+            self.set_cookie_header(cookie)
+
+    def _rebuild_opener(self) -> None:
+        self._drop_conn()
+        self._ssl_ctx = ssl.create_default_context()
+        previous = getattr(self, "_cffi", None)
+        if previous is not None:
+            previous.close()
+        self._cffi = None
+        self._used_cffi = False
+
+    def _host_needs_impersonate(self, url: str) -> bool:
+        host = (urlparse(url).hostname or urlparse(self.site).hostname or "").lower()
+        return bool(host)
+
+    def _impersonate_candidates(self) -> List[str]:
+        ua = self.user_agent or ""
+        if re.search(r"Edg/", ua):
+            return ["chrome", "chrome131"]
+        if re.search(r"Chrome/", ua) and not re.search(r"Firefox/", ua):
+            return ["chrome", "chrome131"]
+        return ["firefox", "firefox133"]
+
+    def _cffi_session(self):
+        sess = getattr(self, "_cffi", None)
+        if sess is not None:
+            return sess
+        try:
+            from curl_cffi import requests as cffi_requests
+        except ImportError:
+            return None
+        last: Optional[BaseException] = None
+        for name in self._impersonate_candidates():
+            try:
+                self._cffi = cffi_requests.Session(impersonate=name, trust_env=True)
+                if self.debug:
+                    print(f"DEBUG impersonate={name}", file=sys.stderr)
+                return self._cffi
+            except Exception as exc:
+                last = exc
+                continue
+        if self.debug and last:
+            print(f"DEBUG curl_cffi impersonate failed: {last}", file=sys.stderr)
+        return None
+
+    def _cffi_http_once(
+        self,
+        url: str,
+        data: Optional[bytes],
+        extra_headers: Optional[dict],
+        method: str,
+        sock_timeout: float,
+        read_timeout: float,
+        follow_redirects: bool = False,
+    ) -> Optional[Tuple[int, str, bytes, str]]:
+        session = self._cffi_session()
+        if session is None:
+            return None
+        if self.debug:
+            print("DEBUG transport=curl_cffi (environment proxy enabled)", file=sys.stderr)
+        for key, value in self.cookies.items():
+            if not key:
+                continue
+            try:
+                session.cookies.set(key, value, secure=key.startswith(("__Host-", "__Secure-")))
+            except Exception:
+                pass
+        hdrs = {
+            "User-Agent": self.user_agent,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        if extra_headers:
+            hdrs.update({k: v for k, v in extra_headers.items() if k.lower() not in ("host", "connection")})
+        follow = False  # _request owns redirects and the shared timeout budget.
+        try:
+            resp = session.request(
+                method,
+                url,
+                data=data,
+                headers=hdrs,
+                timeout=read_timeout,
+                allow_redirects=follow,
+            )
+        except Exception as exc:
+            raise OSError(str(exc)) from exc
+        try:
+            for key, value in resp.cookies.items():
+                if key and value:
+                    self.cookies[key] = value
+        except Exception:
+            pass
+        raw_set: List[str] = []
+        headers = resp.headers
+        if hasattr(headers, "get_list"):
+            try:
+                raw_set = list(headers.get_list("Set-Cookie") or [])
+            except Exception:
+                raw_set = []
+        if not raw_set:
+            single = headers.get("Set-Cookie") if headers is not None else None
+            if single:
+                raw_set = [single]
+        for item in raw_set:
+            jar = SimpleCookie()
+            try:
+                jar.load(item)
+            except Exception:
+                continue
+            for name, morsel in jar.items():
+                if morsel.value:
+                    self.cookies[name] = morsel.value
+        loc = ""
+        if not follow:
+            loc = headers.get("Location") or headers.get("location") or ""
+        final = str(getattr(resp, "url", "") or url)
+        self._last_url = final
+        ctype = headers.get("Content-Type") or headers.get("content-type") or ""
+        raw = resp.content or b""
+        if raw[:2] == b"\x1f\x8b":
+            try:
+                raw = gzip.decompress(raw)
+            except Exception:
+                pass
+        charset = "utf-8"
+        m = re.search(r"charset=([^\s;]+)", ctype, re.I)
+        if m:
+            charset = m.group(1).strip().strip('"')
+        elif getattr(resp, "encoding", None):
+            charset = str(resp.encoding)
+        self._used_cffi = True
+        return int(resp.status_code), loc, raw, charset
+
+    def _drop_conn(self) -> None:
+        conn = getattr(self, "_conn", None)
+        self._conn = None
+        self._conn_host = ""
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _connection(self, parsed, timeout: float):
+        host = parsed.hostname or "qoj.ac"
+        secure = parsed.scheme == "https"
+        port = parsed.port or (443 if secure else 80)
+        proxies = getproxies()
+        proxy = "" if proxy_bypass(host) else (proxies.get(parsed.scheme) or proxies.get("all") or "")
+        key = f"{parsed.scheme}://{host}:{port}|{proxy}"
+        if self._conn is not None and self._conn_host == key:
+            self._conn.timeout = timeout
+            if getattr(self._conn, "sock", None) is not None:
+                self._conn.sock.settimeout(timeout)
+            return self._conn
+        self._drop_conn()
+        tunnel_headers = {}
+        endpoint, endpoint_port = host, port
+        if proxy:
+            pp = urlparse(proxy if "://" in proxy else "http://" + proxy)
+            if pp.scheme != "http" or not pp.hostname:
+                raise OSError("此代理需要 curl_cffi，请运行 ./install.sh 更新依赖")
+            endpoint, endpoint_port = pp.hostname, pp.port or 80
+            if pp.username is not None:
+                auth = unquote(pp.username) + ":" + unquote(pp.password or "")
+                tunnel_headers["Proxy-Authorization"] = "Basic " + base64.b64encode(auth.encode()).decode()
+        if secure:
+            conn = http.client.HTTPSConnection(endpoint, endpoint_port, timeout=timeout, context=self._ssl_ctx)
+        else:
+            conn = http.client.HTTPConnection(endpoint, endpoint_port, timeout=timeout)
+        if proxy:
+            conn.set_tunnel(host, port, headers=tunnel_headers)
+        if self.debug:
+            print("DEBUG transport=stdlib route=" + ("proxy" if proxy else "direct"), file=sys.stderr)
+        self._conn, self._conn_host = conn, key
+        return conn
+
+
+    def set_cookie_header(self, header: str) -> None:
+        header = parse_cookie_input(header)
+        self.cookies.update(cookie_names(header))
+
+    def cookie_header(self) -> str:
+        return "; ".join(f"{k}={v}" for k, v in self.cookies.items() if k)
+
+    def _absorb_set_cookie(self, headers) -> None:
+        raw_list = headers.get_all("Set-Cookie") if hasattr(headers, "get_all") else []
+        if not raw_list:
+            single = headers.get("Set-Cookie")
+            raw_list = [single] if single else []
+        for item in raw_list:
+            jar = SimpleCookie()
+            try:
+                jar.load(item)
+            except Exception:
+                continue
+            for name, morsel in jar.items():
+                if morsel.value:
+                    self.cookies[name] = morsel.value
+
+    @staticmethod
+    def _read_body(fp, limit: int = 8 * 1024 * 1024, deadline: Optional[float] = None, sock=None) -> bytes:
+        chunks: List[bytes] = []
+        n = 0
+        while n < limit:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("read deadline")
+                if sock is not None:
+                    sock.settimeout(remaining)
+            # read(n) can wait indefinitely for n bytes when a peer trickles data.
+            reader = getattr(fp, "read1", fp.read)
+            piece = reader(min(65536, limit - n))
+            if not piece:
+                break
+            chunks.append(piece)
+            n += len(piece)
+        return b"".join(chunks)
+
+    def _http_once(
+        self,
+        url: str,
+        data: Optional[bytes],
+        extra_headers: Optional[dict],
+        method: str,
+        sock_timeout: float,
+        read_timeout: float,
+        follow_redirects: bool = False,
+    ) -> Tuple[int, str, bytes, str]:
+        if self._host_needs_impersonate(url):
+            got = self._cffi_http_once(
+                url, data, extra_headers, method, sock_timeout, read_timeout,
+                follow_redirects=follow_redirects,
+            )
+            if got is not None:
+                return got
+        parsed = urlparse(url)
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+        hdrs = {
+            "Host": parsed.netloc,
+            "User-Agent": self.user_agent,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Accept-Encoding": "gzip",
+            "Connection": "keep-alive",
+        }
+        cookie = self.cookie_header()
+        if cookie:
+            hdrs["Cookie"] = cookie
+        if extra_headers:
+            hdrs.update(extra_headers)
+            if cookie and "Cookie" not in extra_headers:
+                hdrs["Cookie"] = cookie
+        last_err: Optional[BaseException] = None
+        deadline = time.monotonic() + read_timeout
+        for reconnect in range(2):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("request deadline")
+            conn = self._connection(parsed, min(sock_timeout, remaining))
+            try:
+                conn.request(method, path, body=data, headers=hdrs)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("request deadline")
+                response_sock = getattr(conn, "sock", None)
+                if response_sock is not None:
+                    response_sock.settimeout(remaining)
+                resp = conn.getresponse()
+                status = resp.status
+                loc = resp.getheader("Location") or ""
+                ctype = resp.getheader("Content-Type") or ""
+                cenc = (resp.getheader("Content-Encoding") or "").lower()
+                self._absorb_set_cookie(resp.headers)
+                raw = self._read_body(resp, deadline=deadline, sock=response_sock)
+                if cenc == "gzip" and raw:
+                    try:
+                        raw = gzip.decompress(raw)
+                    except Exception:
+                        pass
+                charset = "utf-8"
+                m = re.search(r"charset=([^\s;]+)", ctype, re.I)
+                if m:
+                    charset = m.group(1).strip().strip('"')
+                self._last_url = url
+                return status, loc, raw, charset
+            except (BrokenPipeError, ConnectionResetError, RemoteDisconnected) as exc:
+                last_err = exc
+                self._drop_conn()
+                if reconnect == 0 and method.upper() in ("GET", "HEAD"):
+                    continue
+                raise
+            except (ssl.SSLError, TimeoutError, socket.timeout, OSError):
+                self._drop_conn()
+                raise
+        raise last_err or OSError("connection failed")
+
+    def _request(
+        self,
+        url: str,
+        data: Optional[bytes] = None,
+        headers: Optional[dict] = None,
+        method: Optional[str] = None,
+        timeout: int = 25,
+        retries: int = 1,
+        fatal: bool = True,
+        follow_redirects: bool = False,
+    ) -> Tuple[int, str, str]:
+        if not url.startswith("http"):
+            url = urljoin(self.site + "/", url.lstrip("/"))
+        attempts = max(1, retries + 1)
+        last_err: Optional[BaseException] = None
+        is_post = data is not None
+        if is_post:
+            # Confirmation may leave the keep-alive socket idle for minutes.
+            self._drop_conn()
+        method = (method or ("POST" if is_post else "GET")).upper()
+        deadline = time.monotonic() + max(0.1, timeout)
+        current = url
+        send_data = data
+        send_method = method
+        send_post = is_post
+        self._last_url = current
+        for attempt in range(attempts):
+            if self.debug:
+                print(f"DEBUG {send_method} {current} (try {attempt + 1}/{attempts})", file=sys.stderr)
+            redirects = 0
+            remaining_total = max(0, deadline - time.monotonic())
+            attempts_left = attempts - attempt
+            # Reserve time for later GET attempts, including their backoff.
+            allowance = remaining_total if is_post else max(0, remaining_total - 0.4 * (attempts_left - 1)) / attempts_left
+            attempt_deadline = min(deadline, time.monotonic() + allowance)
+            try:
+                while True:
+                    remaining = attempt_deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("request deadline（读取页面预算耗尽）")
+                    sock_timeout, read_timeout = min(12, remaining), remaining
+                    status, loc, raw, encoding = self._http_once(
+                        current, send_data, headers, send_method, sock_timeout, read_timeout,
+                        follow_redirects=follow_redirects,
+                    )
+                    final = getattr(self, "_last_url", current) or current
+                    if loc:
+                        loc = urljoin(current, loc)
+                    if status in (301, 302, 303, 307, 308) and loc:
+                        if send_post and not follow_redirects:
+                            try:
+                                text = raw.decode(encoding, errors="replace")
+                            except LookupError:
+                                text = raw.decode("utf-8", errors="replace")
+                            return status, loc, text
+                        if redirects >= 5:
+                            current = final
+                            break
+                        current = loc
+                        send_method = "GET"
+                        send_data = None
+                        send_post = False
+                        redirects += 1
+                        continue
+                    current = final
+                    break
+                try:
+                    text = raw.decode(encoding, errors="replace")
+                except LookupError:
+                    text = raw.decode("utf-8", errors="replace")
+                if _is_cloudflare_block(text) and fatal:
+                    if "codeforces" in (urlparse(current).hostname or "").lower() and not getattr(
+                        self, "_used_cffi", False
+                    ):
+                        die(
+                            "命令行访问 Codeforces 被 Cloudflare 拦截。\n"
+                            "请安装能模仿浏览器的库后重试:\n"
+                            + _curl_cffi_install_hint()
+                        )
+                    die(
+                        f"被 Cloudflare 拦截。请重新执行 {SUBMIT_CLI} login"
+                        "（必须用弹出的 Firefox 过验证，不要用自动化窗口）"
+                    )
+                return status, current, text
+            except (ssl.SSLError, TimeoutError, IncompleteRead, socket.timeout, URLError, OSError) as exc:
+                last_err = exc
+                kind = _network_error_kind(exc)
+                handshake_ok = kind == "handshake"
+                can_retry = attempt + 1 < attempts and not is_post and deadline - time.monotonic() > 0.4 * (attempt + 1)
+                if can_retry:
+                    if handshake_ok:
+                        info(f"TLS 握手超时，正在重试 ({attempt + 2}/{attempts})...")
+                    self._rebuild_opener()
+                    time.sleep(0.4 * (attempt + 1))
+                    current = url
+                    send_data = data
+                    send_method = method
+                    send_post = is_post
+                    continue
+                if not fatal:
+                    raise TimeoutError(str(getattr(exc, "reason", exc))) from exc
+                if is_post and not handshake_ok:
+                    die(
+                        "提交请求超时。代码可能已经交上去了，请先查，不要连点:\n"
+                        f"  {SUBMIT_CLI} status"
+                    )
+                if is_post:
+                    die(
+                        "提交时 TLS 握手一直超时。代码多半没交上去，请再试一次；\n"
+                        f"不确定的话先: {SUBMIT_CLI} status"
+                    )
+                die(f"网络错误: {getattr(exc, 'reason', exc)}")
+        if not fatal:
+            raise TimeoutError(str(last_err))
+        die(f"请求失败: {url} ({last_err})")
+        raise AssertionError
+
+    def get(self, url: str, timeout: int = 15, retries: int = 0, fatal: bool = True) -> Tuple[int, str, str]:
+        return self._request(url, timeout=timeout, retries=retries, fatal=fatal)
+
+    def post_form(
+        self,
+        url: str,
+        fields: dict,
+        timeout: int = 25,
+        referer: Optional[str] = None,
+        follow_redirects: bool = False,
+        fatal: bool = True,
+    ) -> Tuple[int, str, str]:
+        data = urlencode(fields).encode("utf-8")
+        headers = {
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Origin": self.site,
+        }
+        if referer:
+            headers["Referer"] = referer
+        return self._request(
+            url, data=data, headers=headers, timeout=timeout, retries=2,
+            follow_redirects=follow_redirects, fatal=fatal,
+        )
+
+    def post_multipart(
+        self,
+        url: str,
+        fields: Dict[str, str],
+        files: Optional[Dict[str, Tuple[str, bytes, str]]] = None,
+        timeout: int = 20,
+        referer: Optional[str] = None,
+        fatal: bool = True,
+    ) -> Tuple[int, str, str]:
+        boundary = "----XcpcQoj" + uuid.uuid4().hex
+        chunks: List[bytes] = []
+
+        def add_field(name: str, value: str) -> None:
+            chunks.append(f"--{boundary}\r\n".encode("utf-8"))
+            chunks.append(
+                f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode("utf-8")
+            )
+            chunks.append(value.encode("utf-8"))
+            chunks.append(b"\r\n")
+
+        def add_file(name: str, filename: str, content: bytes, ctype: str) -> None:
+            chunks.append(f"--{boundary}\r\n".encode("utf-8"))
+            chunks.append(
+                (
+                    f'Content-Disposition: form-data; name="{name}"; '
+                    f'filename="{filename}"\r\n'
+                    f"Content-Type: {ctype}\r\n\r\n"
+                ).encode("utf-8")
+            )
+            chunks.append(content)
+            chunks.append(b"\r\n")
+
+        for key, value in fields.items():
+            add_field(key, value)
+        for key, (filename, content, ctype) in (files or {}).items():
+            add_file(key, filename, content, ctype)
+        chunks.append(f"--{boundary}--\r\n".encode("utf-8"))
+        body = b"".join(chunks)
+        headers = {
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "Origin": self.site,
+        }
+        if referer:
+            headers["Referer"] = referer
+        return self._request(url, data=body, headers=headers, timeout=timeout, retries=1, fatal=fatal)
+
+
+def extract_token(page: str) -> str:
+    patterns = [
+        r'name=["\']_token["\'][^>]*value=["\']([^"\']+)["\']',
+        r'value=["\']([^"\']+)["\'][^>]*name=["\']_token["\']',
+        r'_token\s*:\s*["\']([^"\']+)["\']',
+        r'name="_token"\s+value="([^"]+)"',
+    ]
+    for pat in patterns:
+        m = re.search(pat, page, re.I)
+        if m and m.group(1).strip():
+            return htmlmod.unescape(m.group(1).strip())
+    return extract_csrf(page)
+
+
+def extract_csrf(page: str) -> str:
+    patterns = [
+        r'name=["\']csrf_token["\'][^>]*value=["\']([^"\']+)["\']',
+        r'name=["\']csrfToken["\'][^>]*value=["\']([^"\']+)["\']',
+        r'value=["\']([^"\']+)["\'][^>]*name=["\']csrf_token["\']',
+        r'value=["\']([^"\']+)["\'][^>]*name=["\']csrfToken["\']',
+        r'<meta[^>]+name=["\']X-Csrf-Token["\'][^>]+content=["\']([^"\']+)["\']',
+        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+name=["\']X-Csrf-Token["\']',
+        r'<meta[^>]+name=["\']csrf-token["\'][^>]+content=["\']([^"\']+)["\']',
+        r'data-csrf=["\']([^"\']+)["\']',
+        r'window\.(?:csrf(?:Token|_token)?|_csrf)\s*=\s*[\'"]([^\'"]+)[\'"]',
+        r'csrf(?:_token|Token)?["\']?\s*[:=]\s*["\']([^"\']{16,128})["\']',
+    ]
+    for pat in patterns:
+        m = re.search(pat, page or "", re.I)
+        if m and m.group(1).strip() and "function" not in m.group(1).lower():
+            return htmlmod.unescape(m.group(1).strip())
+    return ""
+
+
+def extract_alerts(page: str) -> str:
+    parts: List[str] = []
+    for pat in (
+        r'class=["\'][^"\']*alert-danger[^"\']*["\'][^>]*>(.*?)</div>',
+        r'class=["\'][^"\']*alert-warning[^"\']*["\'][^>]*>(.*?)</div>',
+        r'class=["\'][^"\']*alert[^"\']*["\'][^>]*>(.*?)</div>',
+    ):
+        for m in re.finditer(pat, page or "", re.I | re.S):
+            text = strip_html(m.group(1)).strip()
+            if text and text not in parts and len(text) < 300:
+                parts.append(text)
+    return " / ".join(parts[:3])
+
+
+def extract_submit_button(page: str) -> Tuple[str, str]:
+    m = re.search(
+        r"<(?:button|input)\b([^>]*name=[\"']submit-answer[\"'][^>]*)>",
+        page or "",
+        re.I,
+    )
+    if m:
+        return "submit-answer", _html_attr(m.group(1), "value") or "answer"
+    return "submit-answer", "answer"
+
+
+def extract_username(page: str) -> str:
+    """Read the logged-in handle from the navbar, not footer/announcement links.
+
+    QOJ pages always contain /user/profile/Qingyu (site owner). The real account
+    sits next to Logout / 登出 in the navigation bar.
+    """
+    handle = extract_cf_handle(page)
+    if handle:
+        return handle
+    logout_at = [m.start() for m in re.finditer(r'href=["\'][^"\']*/logout["\']', page, re.I)]
+    if not logout_at:
+        logout_at = [m.start() for m in re.finditer(r">\s*(Logout|登出)\s*<", page, re.I)]
+    best = ""
+    best_dist = 10**9
+    for pm in re.finditer(r"/user/profile/([^\"'/?#<\s]+)", page):
+        for pos in logout_at:
+            dist = abs(pm.start() - pos)
+            if dist < best_dist:
+                best_dist = dist
+                best = pm.group(1)
+    if best and best_dist < 2500:
+        return htmlmod.unescape(best)
+
+    nav = re.search(r"<nav\b[^>]*>(.*?)</nav>", page, re.I | re.S)
+    if nav:
+        names = re.findall(r"/user/profile/([^\"'/?#<\s]+)", nav.group(1))
+        if names:
+            return htmlmod.unescape(names[0])
+
+    m = re.search(r'data-username=["\']([^"\']+)["\']', page, re.I)
+    if m:
+        return htmlmod.unescape(m.group(1))
+    return ""
+
+
+def _cf_login_form(page: str) -> bool:
+    return bool(
+        re.search(r'name=["\']handleOrEmail["\']', page or "", re.I)
+        or re.search(r'id=["\']enterForm["\']', page or "", re.I)
+    )
+
+
+def _cf_enter_href(html: str) -> bool:
+    """True if this snippet links to the login page /enter, not /contest/123/enter."""
+    return bool(
+        re.search(
+            r"""href=["'](?:https?://[^/"']+)?/enter(?:["'?#]|$)""",
+            html or "",
+            re.I,
+        )
+    )
+
+
+def extract_cf_handle(page: str) -> str:
+    """Current user only. Public /profile/tourist links do not count."""
+    if _cf_login_form(page):
+        return ""
+    chooser = _cf_lang_chooser(page)
+    if chooser and _cf_enter_href(chooser):
+        return ""
+    m = re.search(r"""(?:^|[;\s{])handle\s*=\s*["']([^"']*)["']""", page or "")
+    if m:
+        name = htmlmod.unescape(m.group(1)).strip()
+        if name and name.lower() not in ("null", "undefined", "anonymous", "guest"):
+            return name
+    if not chooser:
+        return ""
+    names = re.findall(
+        r"""href=["'](?:https?://[^/"']+)?/profile/([^"'/?#]+)""",
+        chooser,
+        re.I,
+    )
+    names = [htmlmod.unescape(n) for n in names if n and n.lower() not in ("logout",)]
+    return names[-1] if names else ""
+
+
+def extract_cf_handle_from_url(url: str) -> str:
+    m = re.search(r"/profile/([^/?#]+)", url or "", re.I)
+    if not m:
+        return ""
+    name = htmlmod.unescape(m.group(1)).strip()
+    if name.lower() in ("logout", "enter", "register"):
+        return ""
+    return name
+
+
+def _cf_handle_from_firefox_profile(profile: Optional[Path]) -> str:
+    if not profile or not profile.is_dir():
+        return ""
+    pat = re.compile(r"codeforces\.com/profile/([A-Za-z0-9_.-]+)", re.I)
+    found: List[str] = []
+    places = profile / "places.sqlite"
+    if places.is_file():
+        try:
+            con = sqlite3.connect(f"file:{places}?mode=ro", uri=True, timeout=5)
+            try:
+                rows = con.execute(
+                    "SELECT url FROM moz_places WHERE url LIKE '%codeforces.com/profile/%' "
+                    "ORDER BY last_visit_date DESC LIMIT 30"
+                ).fetchall()
+            finally:
+                con.close()
+            for (url,) in rows:
+                m = pat.search(str(url or ""))
+                if m:
+                    found.append(m.group(1))
+        except sqlite3.Error:
+            pass
+    for rel in (
+        "sessionstore.jsonlz4",
+        "sessionstore.js",
+        "sessionstore-backups/recovery.jsonlz4",
+        "sessionstore-backups/previous.jsonlz4",
+        "sessionstore-backups/recovery.baklz4",
+    ):
+        path = profile / rel
+        if not path.is_file():
+            continue
+        try:
+            blob = path.read_bytes()[:3_000_000]
+        except OSError:
+            continue
+        for m in pat.finditer(blob.decode("latin-1", errors="ignore")):
+            found.append(m.group(1))
+    skip = {"logout", "enter", "register", "tourist"}
+    names = [n for n in found if n and n.lower() not in skip]
+    if not names:
+        return ""
+    return max(set(names), key=names.count)
+
+
+def _cf_lang_chooser(page: str) -> str:
+    m = re.search(
+        r'class=["\'][^"\']*lang-chooser[^"\']*["\'][\s\S]{0,1200}',
+        page or "",
+        re.I,
+    )
+    return m.group(0) if m else ""
+
+
+def looks_logged_in(page: str, url: str = "", expect: str = "") -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    cf_page = "codeforces" in host or "codeforces" in (url or "").lower()
+    if not cf_page and _cf_lang_chooser(page) and not re.search(
+        r'id=["\']form-login["\']', page or "", re.I
+    ):
+        cf_page = True
+    if cf_page:
+        if _cf_login_form(page):
+            return False
+        handle = extract_cf_handle(page)
+        if not handle:
+            return False
+        if expect and handle.lower() != expect.lower():
+            return False
+        return True
+    if re.search(r'id=["\']form-login["\']', page, re.I) or re.search(
+        r'id=["\']input-username["\']', page, re.I
+    ):
+        return False
+    if "/login" in (url or "") and re.search(r"<title>[^<]*(Login|登录)", page, re.I):
+        return False
+    if re.search(r'href=["\'][^"\']*/logout["\']', page, re.I):
+        return True
+    if re.search(r">\s*(Logout|登出)\s*<", page, re.I):
+        return True
+    if expect and re.search(
+        rf"/user/profile/{re.escape(expect)}(?:['\"/?#<\s]|$)", page
+    ):
+        return True
+    return False
+
+
+def _html_attr(attrs: str, name: str) -> str:
+    m = re.search(
+        rf'''(?:^|\s){re.escape(name)}\s*=\s*(?:["']([^"']*)["']|([^\s>]+))''',
+        attrs or "",
+        re.I,
+    )
+    if not m:
+        return ""
+    return htmlmod.unescape((m.group(1) or m.group(2) or "").strip())
+
+
+def _parse_option_tags(inner: str) -> List[Tuple[str, str]]:
+    options: List[Tuple[str, str]] = []
+    for om in re.finditer(r"<option\b([^>]*)>(.*?)</option>", inner or "", re.I | re.S):
+        attrs, label = om.group(1), strip_html(om.group(2))
+        value = _html_attr(attrs, "value")
+        if not value:
+            value = label
+        if "disabled" in attrs.lower() and not value:
+            continue
+        if value or label:
+            options.append((value, label or value))
+    return options
+
+
+def _is_prog_lang_options(options: List[Tuple[str, str]]) -> bool:
+    blob = " ".join(f"{v} {l}" for v, l in options).lower()
+    return any(
+        k in blob
+        for k in ("c++", "python", "pypy", "java", "rust", "kotlin", "pascal", "haskell")
+    )
+
+
+def parse_select_options(page: str, name: str) -> List[Tuple[str, str]]:
+    want = (name or "").lower()
+    want_id = f"input-{want}"
+    for sm in re.finditer(r"<select\b([^>]*)>(.*?)</select>", page, re.I | re.S):
+        attrs, inner = sm.group(1), sm.group(2)
+        nm = _html_attr(attrs, "name").lower()
+        sid = _html_attr(attrs, "id").lower()
+        if nm == want or sid in (want, want_id):
+            return _parse_option_tags(inner)
+    return []
+
+
+def collect_language_options(page: str) -> Tuple[str, List[Tuple[str, str]]]:
+    """Find the programming-language <select>, not the statement Languages dropdown."""
+    preferred: List[Tuple[str, List[Tuple[str, str]]]] = []
+    others: List[Tuple[str, List[Tuple[str, str]]]] = []
+    for sm in re.finditer(r"<select\b([^>]*)>(.*?)</select>", page, re.I | re.S):
+        attrs, inner = sm.group(1), sm.group(2)
+        name = _html_attr(attrs, "name") or "answer_answer_language"
+        opts = _parse_option_tags(inner)
+        if not opts or not _is_prog_lang_options(opts):
+            continue
+        if name.lower() == "programtypeid":
+            return name, opts
+        if "answer" in name.lower() or "language" in name.lower():
+            preferred.append((name, opts))
+        else:
+            others.append((name, opts))
+    if preferred:
+        preferred.sort(key=lambda x: (0 if "answer" in x[0].lower() else 1, x[0]))
+        return preferred[0]
+    if others:
+        return others[0]
+    radios: List[Tuple[str, str]] = []
+    radio_name = "answer_answer_language"
+    for im in re.finditer(r"<input\b([^>]*)>", page, re.I):
+        attrs = im.group(1)
+        if _html_attr(attrs, "type").lower() != "radio":
+            continue
+        name = _html_attr(attrs, "name")
+        value = _html_attr(attrs, "value")
+        if "language" in name.lower() and value:
+            radio_name = name
+            radios.append((value, value))
+    if radios and _is_prog_lang_options(radios):
+        return radio_name, radios
+    return "answer_answer_language", []
+
+
+def pick_language(options: List[Tuple[str, str]], suffix: str, explicit: Optional[str] = None) -> str:
+    if not options:
+        die("题目页没有语言选项，可能未登录或没有提交表单")
+    cleaned = [
+        (v, l) for v, l in options if "diagnostic" not in f"{v} {l}".lower()
+    ]
+    if cleaned:
+        options = cleaned
+    if explicit:
+        want = norm_lang(explicit)
+        for value, label in options:
+            blob = norm_lang(f"{value} {label}")
+            if want in (norm_lang(value), norm_lang(label), blob) or want in blob:
+                return value
+        names = ", ".join(f"{v} ({l})" if l != v else v for v, l in options)
+        die(f"找不到语言 {explicit!r}。可选: {names}")
+    prefer = EXT_LANG_PREFER.get(suffix.lower(), [])
+    cpp_file = suffix.lower() in {".cpp", ".cc", ".cxx", ".c++"}
+    ranked: List[Tuple[int, int, str]] = []
+    for value, label in options:
+        blob = norm_lang(f"{label} {value}")
+        score = 10_000
+        for i, pref in enumerate(prefer):
+            if pref == blob or blob.startswith(pref) or pref in blob:
+                score = i
+                break
+        if cpp_file and "c++" not in blob:
+            score += 5_000
+        ver = 0
+        vm = re.search(r"(\d+)\.(\d+)", label or "")
+        if vm:
+            ver = -(int(vm.group(1)) * 100 + int(vm.group(2)))
+        ranked.append((score, ver, value))
+    ranked.sort()
+    return ranked[0][2]
+
+
+def language_label(options: List[Tuple[str, str]], value: str) -> str:
+    for item, label in options:
+        if item == value:
+            text = (label or value).strip() or value
+            if value.isdigit() and text != value:
+                return f"{text}  ({value})"
+            return text
+    return value
+
+
+def canonical_problem_url(url: str) -> str:
+    parsed = urlparse(url)
+    path = re.sub(r"/statement/[^/]+/?$", "", parsed.path or "")
+    path = re.sub(r"/(?:statistics|hack)/?$", "", path)
+    path = path.rstrip("/") or "/"
+    return urlunparse((parsed.scheme, parsed.netloc, path, "", "", ""))
+
+
+def problem_page_candidates(url: str, site: str, contest_id: str, problem_id: str) -> List[str]:
+    base = canonical_problem_url(url)
+    if not re.search(r"/problem/\d+$", base):
+        if contest_id:
+            base = f"{site.rstrip('/')}/contest/{contest_id}/problem/{problem_id}"
+        else:
+            base = f"{site.rstrip('/')}/problem/{problem_id}"
+    out: List[str] = []
+    for item in (
+        base + "?tab=submit-answer",
+        f"{base}/submit",
+        base + "?tab=submit",
+        f"{base}/statement/zh_cn",
+        base,
+        f"{base}/statement/default",
+        f"{base}/statement/en",
+        base + "?locale=en",
+        f"{site.rstrip('/')}/problem/{problem_id}?tab=submit-answer",
+        f"{site.rstrip('/')}/problem/{problem_id}/submit",
+        f"{site.rstrip('/')}/problem/{problem_id}",
+    ):
+        if item not in out:
+            out.append(item)
+    return out
+
+
+def iter_submit_hrefs(page: str, current_url: str) -> List[str]:
+    found: List[str] = []
+
+    def add(href: str) -> None:
+        href = htmlmod.unescape(href or "").strip()
+        if not href or href.startswith("javascript:"):
+            return
+        if href.startswith("#"):
+            href = current_url.split("#")[0]
+        else:
+            href = urljoin(current_url, href).split("#")[0]
+        if href not in found:
+            found.append(href)
+
+    for href in re.findall(r'href=["\']([^"\']*tab-submit-answer[^"\']*)["\']', page or "", re.I):
+        add(href)
+    for href in re.findall(r'href=["\']([^"\']+/submit(?:\?[^"\']*)?)["\']', page or "", re.I):
+        add(href)
+    for href, inner in re.findall(
+        r'<a\b[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>',
+        page or "",
+        re.I | re.S,
+    ):
+        text = strip_html(inner).strip().lower()
+        if text in ("submit", "提交", "submit!"):
+            add(href)
+    return found
+
+
+def extract_form_action(page: str, current_url: str) -> str:
+    for m in re.finditer(r"<form\b([^>]*)>(.*?)</form>", page or "", re.I | re.S):
+        attrs, body = m.group(1), m.group(2)
+        if "submit-answer" not in body and "answer_answer" not in body:
+            continue
+        action = _html_attr(attrs, "action")
+        if not action:
+            return current_url.split("#")[0]
+        return urljoin(current_url, action).split("#")[0]
+    return ""
+
+
+def parse_contest_problems(
+    page: str, site: str, contest_id: str, kind: Optional[str] = None
+) -> Dict[str, dict]:
+    if is_codeforces(site):
+        k = kind or ("gym" if "/gym/" in f"{site}/{page[:1500]}" else "contest")
+        return parse_cf_contest_problems(page, site, contest_id, k)
+    problems: Dict[str, dict] = {}
+    row_re = re.compile(
+        r"<tr\b[^>]*>\s*"
+        r"<td\b[^>]*>\s*([A-Za-z]{1,2})\s*</td>\s*"
+        r"<td\b[^>]*>\s*<a\b[^>]*href=[\"']([^\"']+)[\"'][^>]*>(.*?)</a>",
+        re.I | re.S,
+    )
+    for letter, href, title_html in row_re.findall(page):
+        href = htmlmod.unescape(href)
+        m = re.search(rf"/contest/{contest_id}/problem/(\d+)", href)
+        if not m:
+            continue
+        pid = m.group(1)
+        url = canonical_problem_url(urljoin(site + "/", href))
+        problems[letter.upper()] = {
+            "id": pid,
+            "title": strip_html(title_html) or pid,
+            "url": url,
+        }
+
+    if problems:
+        return problems
+
+    link_re = re.compile(
+        rf'href=["\']([^"\']*/contest/{contest_id}/problem/(\d+)[^"\']*)["\'][^>]*>(.*?)</a>',
+        re.I | re.S,
+    )
+    seen = set()
+    letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    idx = 0
+    for href, pid, title_html in link_re.findall(page):
+        if pid in seen:
+            continue
+        seen.add(pid)
+        if idx >= len(letters):
+            letter = f"P{idx + 1}"
+        else:
+            letter = letters[idx]
+        idx += 1
+        problems[letter] = {
+            "id": pid,
+            "title": strip_html(title_html) or pid,
+            "url": canonical_problem_url(urljoin(site + "/", htmlmod.unescape(href))),
+        }
+    return problems
+
+
+def parse_cf_contest_problems(
+    page: str, site: str, contest_id: str, kind: str = "contest"
+) -> Dict[str, dict]:
+    problems: Dict[str, dict] = {}
+    kind = kind if kind in ("contest", "gym") else "contest"
+    cid = re.escape(str(contest_id))
+
+    def add(letter: str, title_html: str = "") -> None:
+        letter = (letter or "").upper()
+        if not re.fullmatch(r"[A-Z]{1,2}\d*", letter):
+            return
+        title = strip_html(title_html)
+        title = re.sub(rf"^{re.escape(letter)}\s*[.\-:]\s*", "", title, flags=re.I).strip()
+        if not title or title.upper() == letter:
+            title = letter
+        prev = problems.get(letter)
+        if prev and len(str(prev.get("title") or "")) >= len(title) and prev.get("title") != letter:
+            return
+        problems[letter] = {
+            "id": letter,
+            "title": title,
+            "url": f"{site.rstrip('/')}/{kind}/{contest_id}/problem/{letter}",
+        }
+
+    link_re = re.compile(
+        rf'href=["\'](?:https?://[^/"\']+)?/(?:{kind}|contest|gym)/{cid}'
+        rf'/problem/([A-Za-z][A-Za-z0-9]*)(?:[/?#][^"\']*)?["\'][^>]*>(.*?)</a>',
+        re.I | re.S,
+    )
+    for letter, title_html in link_re.findall(page or ""):
+        add(letter, title_html)
+    for letter in re.findall(
+        rf'/(?:{kind}|contest|gym)/{cid}/problem/([A-Za-z][A-Za-z0-9]*)',
+        page or "",
+        re.I,
+    ):
+        add(letter)
+    for letter in re.findall(
+        rf'/problemset/problem/{cid}/([A-Za-z][A-Za-z0-9]*)',
+        page or "",
+        re.I,
+    ):
+        add(letter)
+    return problems
+
+
+def fetch_cf_contest_via_api(
+    client: Client, site: str, contest_id: str, kind: str
+) -> Optional[Tuple[str, Dict[str, dict]]]:
+    api = (
+        f"{site.rstrip('/')}/api/contest.standings?"
+        + urlencode({"contestId": str(contest_id), "from": "1", "count": "1"})
+    )
+    try:
+        status, _, body = client.get(api, timeout=5, retries=0, fatal=False)
+    except (TimeoutError, OSError):
+        return None
+    text = (body or "").lstrip()
+    if status >= 400 or not text.startswith("{"):
+        return None
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if str(data.get("status") or "").upper() != "OK":
+        return None
+    result = data.get("result") or {}
+    name = str((result.get("contest") or {}).get("name") or "").strip()
+    problems: Dict[str, dict] = {}
+    for item in result.get("problems") or []:
+        letter = str(item.get("index") or "").upper()
+        if not re.fullmatch(r"[A-Z]{1,2}\d*", letter):
+            continue
+        title = str(item.get("name") or letter).strip() or letter
+        problems[letter] = {
+            "id": letter,
+            "title": title,
+            "url": f"{site.rstrip('/')}/{kind}/{contest_id}/problem/{letter}",
+        }
+    if not problems:
+        return None
+    if not name or _is_junk_contest_name(name):
+        name = f"Contest {contest_id}"
+    return name, problems
+
+
+_JUNK_CONTEST_NAMES = {
+    "dashboard",
+    "codeforces",
+    "problems",
+    "problem",
+    "submit",
+    "submit code",
+    "standings",
+    "gym",
+    "contests",
+    "contest",
+    "problemset",
+    "enter",
+    "login",
+    "status",
+    "submissions",
+    "my submissions",
+    "my",
+    "register",
+    "registration",
+    "finished",
+    "practice",
+    "virtual participation",
+    "clone contest to mashup",
+    "contest materials",
+    "announcement",
+    "announcement (en)",
+}
+
+
+def _is_junk_contest_name(name: str) -> bool:
+    text = re.sub(r"\s+", " ", (name or "").strip())
+    if not text:
+        return True
+    if len(text) > 100:
+        return True
+    low = text.lower()
+    if low in _JUNK_CONTEST_NAMES:
+        return True
+    if low.startswith("submit "):
+        return True
+    if re.match(r"^[a-z]{1,2}\d*\.\s+", low):
+        return True
+    if re.search(
+        r"function\s*\(|\{\s*|\$\(|javascript:|data-page-url|"
+        r"virtual contest is a way|clone this contest|sidebar-caption",
+        low,
+    ):
+        return True
+    return False
+
+
+def contest_display_name(contest: dict) -> str:
+    name = str(contest.get("name") or "").strip()
+    if name and not _is_junk_contest_name(name):
+        return name
+    cid = contest.get("contest_id")
+    if cid:
+        return f"Contest {cid}"
+    return name or "Contest"
+
+
+def parse_contest_name(page: str, site: str = "", contest_id: str = "") -> str:
+    cf = is_codeforces(site) or bool(re.search(r"\bcodeforces\b", page[:2000] or "", re.I))
+    m = re.search(r"<title>(.*?)</title>", page, re.I | re.S)
+    if m:
+        title = strip_html(m.group(1))
+        if cf or re.search(r"\bcodeforces\b", title, re.I):
+            parts = [p.strip() for p in re.split(r"\s*[-–—|]\s*", title) if p.strip()]
+            for part in parts:
+                if not _is_junk_contest_name(part):
+                    return part
+        title = re.sub(r"\s*[-|].*$", "", title).strip()
+        if title and not _is_junk_contest_name(title):
+            return title
+    if contest_id:
+        cid = re.escape(str(contest_id))
+        for m in re.finditer(
+            rf'href=["\'][^"\']*/(?:contest|gym)/{cid}(?:/?|[?#][^"\']*)?["\'][^>]*>\s*([^<]{{1,80}})\s*</a>',
+            page or "",
+            re.I,
+        ):
+            name = strip_html(m.group(1)).strip()
+            if name and not _is_junk_contest_name(name):
+                return name
+    m = re.search(r"<h1\b[^>]*>([^<]{1,80})</h1>", page, re.I)
+    if m:
+        name = strip_html(m.group(1)).strip()
+        if name and not _is_junk_contest_name(name):
+            return name
+    return ""
+
+
+class _StatusMarkup(HTMLParser):
+    """Collect nested text and semantic status attributes without truncating spans."""
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.nodes = []
+        self.stack = []
+        self.text = []
+
+    def handle_starttag(self, tag, attrs):
+        node = {"tag": tag, "attrs": dict(attrs), "text": []}
+        self.nodes.append(node)
+        if tag not in {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}:
+            self.stack.append(node)
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        self.handle_endtag(tag)
+
+    def handle_endtag(self, tag):
+        for i in range(len(self.stack) - 1, -1, -1):
+            if self.stack[i]["tag"] == tag:
+                del self.stack[i:]
+                break
+
+    def handle_data(self, data):
+        if any(n["tag"] in {"script", "style"} for n in self.stack):
+            return
+        self.text.append(data)
+        for node in self.stack:
+            node["text"].append(data)
+
+
+def _status_from_markup(markup: str, marked_only: bool = False) -> str:
+    parsed = _StatusMarkup()
+    parsed.feed(markup)
+    candidates = []
+    for node in parsed.nodes:
+        attrs = node["attrs"]
+        classes = (attrs.get("class") or "").split()
+        marked = any("status" in c or "verdict" in c for c in classes)
+        marked = marked or bool(attrs.get("data-verdict") or attrs.get("data-status"))
+        if marked_only and not marked:
+            continue
+        # Text wins over styling: a generic rejected class may contain TLE/RE.
+        candidates.append(" ".join(node["text"]))
+        candidates.extend(attrs.get(key) or "" for key in
+                          ("data-verdict", "data-status", "title", "data-original-title", "aria-label"))
+        for cls in classes:
+            if cls.startswith(("uoj-status-", "verdict-")):
+                candidates.append(re.sub(r"^(?:uoj-status-|verdict-)", "", cls).replace("-", " "))
+    if not marked_only:
+        candidates.append(" ".join(parsed.text))
+    generic = ""
+    for candidate in candidates:
+        verdict = short_verdict(candidate)
+        if not candidate.strip() or verdict == "UNKNOWN":
+            continue
+        if verdict == "REJECT":
+            generic = candidate.strip()
+            continue
+        return candidate.strip()
+    return generic
+
+
+def _uoj_status_text(html: str) -> str:
+    return _status_from_markup(html, marked_only=True)
+
+
+def parse_submission_rows(page: str) -> List[dict]:
+    rows = []
+    seen = set()
+    headers = [strip_html(x).strip().lower() for x in re.findall(r"<th\b[^>]*>(.*?)</th>", page, re.I | re.S)]
+    result_columns = [i for i, h in enumerate(headers) if h in {"status", "result", "verdict", "状态", "结果", "评测结果", "score", "得分"}]
+    for tr in re.findall(r"<tr\b[^>]*>(.*?)</tr>", page, re.I | re.S):
+        sid_m = re.search(r"/submission/(\d+)", tr)
+        if not sid_m:
+            continue
+        sid = sid_m.group(1)
+        if sid in seen:
+            continue
+        seen.add(sid)
+        links = [(htmlmod.unescape(h), strip_html(t)) for h, t in re.findall(
+            r'<a\b[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', tr, re.I | re.S
+        )]
+        problem = ""
+        problem_id = ""
+        contest_id = ""
+        submitter = ""
+        for href, text in links:
+            if not contest_id:
+                cm = re.search(r"/contest/(\d+)", href)
+                if cm:
+                    contest_id = cm.group(1)
+            if not problem_id:
+                pm = re.search(r"/problem/(\d+)", href)
+                if pm:
+                    problem_id = pm.group(1)
+                    problem = text
+            if not submitter:
+                um = re.search(r"/user/profile/([^/?#'\"]+)", href)
+                if um:
+                    submitter = htmlmod.unescape(um.group(1))
+        raw_cells = re.findall(r"<td\b[^>]*>.*?</td>", tr, re.I | re.S)
+        cells = [strip_html(td) for td in raw_cells]
+        status = ""
+        for index in result_columns:
+            if index < len(raw_cells):
+                status = _status_from_markup(raw_cells[index])
+                if not status and headers[index] in {"score", "得分"}:
+                    score = strip_html(raw_cells[index])
+                    if re.fullmatch(r"100(?:\.0+)?", score):
+                        status = "Accepted"
+                if status:
+                    break
+        status = status or _uoj_status_text(tr)
+        if not status:
+            for cell in raw_cells:
+                # Never interpret problem titles, usernames, or submission IDs as verdicts.
+                if re.search(r'href=["\'][^"\']*/(?:problem/|user/profile/)', cell, re.I):
+                    continue
+                status = _status_from_markup(cell)
+                if status:
+                    break
+        rows.append({
+            "id": sid,
+            "problem": problem,
+            "problem_id": problem_id,
+            "contest_id": contest_id,
+            "submitter": submitter,
+            "status": status or "?",
+            "cells": cells,
+            "submit_ts": _parse_submit_clock(cells),
+            "submit_time": submission_time_text(tr),
+            "url_path": f"/submission/{sid}",
+        })
+    return rows
+
+
+def _contest_problem_ids(contest: dict) -> set:
+    ids = set()
+    for item in (contest.get("problems") or {}).values():
+        pid = str((item or {}).get("id") or "")
+        if pid:
+            ids.add(pid)
+    return ids
+
+
+def _contest_problem_label(contest: dict, row: dict) -> str:
+    pid = str(row.get("problem_id") or "")
+    for letter, item in (contest.get("problems") or {}).items():
+        if str((item or {}).get("id") or "") == pid:
+            title = str((item or {}).get("title") or "").strip()
+            return f"{letter}. {title}" if title else str(letter)
+    return str(row.get("problem") or pid or "")
+
+
+def _submission_row_matches(
+    row: dict,
+    contest: dict,
+    problem_id: Optional[str] = None,
+) -> bool:
+    username = str(contest.get("username") or "")
+    submitter = str(row.get("submitter") or "")
+    if username and submitter and submitter != username:
+        return False
+    cid = str(contest.get("contest_id") or "")
+    row_cid = str(row.get("contest_id") or "")
+    if cid and row_cid and row_cid != cid:
+        return False
+    want = str(problem_id or "")
+    row_pid = str(row.get("problem_id") or "")
+    if want:
+        return (not row_pid) or row_pid == want
+    known = _contest_problem_ids(contest)
+    if known and row_pid:
+        return row_pid in known
+    return True
+
+
+def submission_time_text(markup: str) -> str:
+    parsed = _StatusMarkup()
+    parsed.feed(markup)
+    candidates = []
+    for node in parsed.nodes:
+        # Prefer the visible date; attributes supply dates for relative-time labels.
+        if node["tag"] in {"td", "time", "span", "a"}:
+            candidates.append(" ".join(node["text"]))
+            candidates.extend(node["attrs"].get(key) or "" for key in
+                              ("datetime", "title", "data-original-title"))
+    patterns = (
+        r"\b20\d{2}-\d{2}-\d{2}[T\s]+\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})?",
+        r"\b[A-Za-z]{3}/\d{1,2}/20\d{2}\s+\d{2}:\d{2}(?::\d{2})?",
+        r"\b\d{1,2}\.[A-Za-z]{3}\.20\d{2}\s+\d{2}:\d{2}(?::\d{2})?",
+    )
+    for candidate in candidates:
+        for pattern in patterns:
+            match = re.search(pattern, candidate)
+            if match:
+                return re.sub(r"(?<=\d)T(?=\d)", " ", re.sub(r"\s+", " ", match.group(0)))
+    return "-"
+
+
+def _parse_submit_clock(cells: List[str]) -> Optional[float]:
+    for cell in cells or []:
+        m = re.search(r"(20\d{2}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?)", cell)
+        if not m:
+            continue
+        text = m.group(1)
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+            try:
+                return time.mktime(time.strptime(text, fmt))
+            except ValueError:
+                continue
+    return None
+
+
+def parse_submission_status(page: str) -> dict:
+    text = strip_html(page)
+    status = _uoj_status_text(page)
+    scoped = re.search(
+        r'class=["\'][^"\']*(?:uoj-status|submission-status|verdict)[^"\']*["\'][^>]*>(.*?)</',
+        page,
+        re.I | re.S,
+    )
+    blob = strip_html(scoped.group(1)) if scoped else (status or page)
+    fail_re = (
+        r"(Wrong Answer|Time Limit Exceeded|Memory Limit Exceeded|Runtime Error|"
+        r"Compile Error|Compilation Error|Output Limit Exceeded|"
+        r"Dangerous Syscall|System Error|Partially Correct|"
+        r"答案错误|时间超限|内存超限|运行错误|编译错误|输出超限)"
+    )
+    fail = re.search(fail_re, blob, re.I)
+    if not fail:
+        for sm in re.finditer(
+            r'class=["\'][^"\']*uoj-status[^"\']*["\'][^>]*>(.*?)</',
+            page or "",
+            re.I | re.S,
+        ):
+            fail = re.search(fail_re, strip_html(sm.group(1)), re.I)
+            if fail:
+                break
+    if fail:
+        status = strip_html(fail.group(1))
+    elif not status or _test_pending(status):
+        ac = None
+        for sm in re.finditer(
+            r'class=["\'][^"\']*uoj-status[^"\']*["\'][^>]*>(.*?)</',
+            page or "",
+            re.I | re.S,
+        ):
+            piece = strip_html(sm.group(1))
+            if re.search(r"(Accepted|正确)", piece, re.I) and not _test_pending(piece):
+                ac = piece
+                break
+        if ac:
+            status = ac
+        elif not status:
+            pend = re.search(
+                r"(Judging|Waiting|Compiling|Pending|评测中|等待评测|编译中)",
+                blob,
+                re.I,
+            )
+            if pend:
+                status = strip_html(pend.group(1))
+    score_m = re.search(r"\b(\d{1,3})\s*(?:/|&nbsp;/&nbsp;|/)\s*100\b", text)
+    if not score_m:
+        score_m = re.search(r"(?:score|分数|得分)\s*[:：]?\s*(\d{1,3})\b", text, re.I)
+    time_m = re.search(r"(\d+(?:\.\d+)?)\s*ms", text, re.I)
+    mem_m = re.search(r"(\d+(?:\.\d+)?)\s*(?:KB|KiB|MB|MiB)", text, re.I)
+    score = score_m.group(1) if score_m else ""
+    low = (status or "").lower()
+    failed = bool(fail)
+    pending = (not status) or any(h in low for h in PENDING_HINTS)
+    if failed or any(
+        v in low for v in ("accepted", "正确", "wrong", "error", "exceeded", "编译错误", "答案")
+    ):
+        pending = False
+    if "compile error" in low or "compilation error" in low:
+        pending = False
+    if (
+        not failed
+        and pending
+        and score == "100"
+        and re.search(r"\b100\s*/\s*100\b", text)
+    ):
+        pending = False
+        status = "Accepted"
+    return {
+        "status": status or "Judging",
+        "score": score,
+        "time": time_m.group(0) if time_m else "",
+        "memory": mem_m.group(0) if mem_m else "",
+        "pending": pending,
+    }
+
+
+TEST_VERDICT_RE = (
+    r"(Compile Error|Compilation Error|Accepted|Wrong Answer|"
+    r"Time Limit Exceeded|Memory Limit Exceeded|Runtime Error|"
+    r"Output Limit Exceeded|Dangerous Syscall|System Error|"
+    r"Partially Correct|Skipped|Judging|Waiting|Compiling|Pending|"
+    r"编译错误|答案错误|时间超限|内存超限|运行错误|输出超限|正确|评测中|等待评测|编译中)"
+)
+
+
+def _cell_time(text: str) -> str:
+    m = re.search(r"(\d+(?:\.\d+)?)\s*ms", text or "", re.I)
+    return m.group(0) if m else ""
+
+
+def _cell_memory(text: str) -> str:
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(?:KB|KiB|MB|MiB)", text or "", re.I)
+    return m.group(0) if m else ""
+
+
+def _test_pending(status: str) -> bool:
+    low = (status or "").lower()
+    if not status:
+        return True
+    return any(
+        h in low
+        for h in ("waiting", "judging", "pending", "compiling", "评测中", "等待评测", "编译中")
+    )
+
+
+def _split_submission_html(page: str) -> Tuple[str, str]:
+    m = re.search(
+        r'(id=["\'](?:details|status-details|testdata)["\']|>\s*Testdata\s*<|测试点详情)',
+        page or "",
+        re.I,
+    )
+    if m:
+        return page[: m.start()], page[m.start() :]
+    m = re.search(r"<tr\b[^>]*>[\s\S]{0,80}#\s*1\b", page or "", re.I)
+    if m:
+        return page[: m.start()], page[m.start() :]
+    return page or "", page or ""
+
+
+def parse_submission_tests(page: str, sid: str = "") -> List[dict]:
+    tests: List[dict] = []
+    seen = set()
+    sid = str(sid or "").lstrip("#")
+
+    def valid_idx(idx: str) -> bool:
+        if not str(idx).isdigit():
+            return False
+        n = int(idx)
+        if n < 1 or n > 999:
+            return False
+        if sid and str(n) == sid:
+            return False
+        return True
+
+    def add(idx: str, status: str, time_s: str, mem_s: str) -> None:
+        if not valid_idx(idx):
+            return
+        idx = str(int(idx))
+        status = (status or "").strip()
+        item = {
+            "id": idx,
+            "status": status or "Judging",
+            "time": time_s or "",
+            "memory": mem_s or "",
+            "pending": _test_pending(status),
+        }
+        if idx in seen:
+            for old in tests:
+                if old["id"] == idx:
+                    if status and not _test_pending(status):
+                        old.update(item)
+                    elif not old.get("time") and time_s:
+                        old.update(item)
+                    break
+            return
+        seen.add(idx)
+        tests.append(item)
+
+    for tr in re.findall(r"<tr\b[^>]*>(.*?)</tr>", page or "", re.I | re.S):
+        if re.search(r"/submission/\d+", tr):
+            continue
+        raw_cells = re.findall(r"<t[dh]\b[^>]*>(.*?)</t[dh]>", tr, re.I | re.S)
+        cells = [strip_html(td) for td in raw_cells]
+        joined = " ".join(cells)
+        if re.search(r"subtask", joined, re.I) and not re.search(r"#\s*\d{1,3}\b", joined):
+            continue
+        idx = ""
+        for cell in cells[:3]:
+            if re.search(r"subtask", cell, re.I):
+                continue
+            m = re.search(
+                r"^(?:#|test(?:\s*case)?|测试点?)?\s*(\d{1,3})$",
+                cell,
+                re.I,
+            )
+            if m and valid_idx(m.group(1)):
+                idx = m.group(1)
+                break
+        if not idx:
+            continue
+        status = _uoj_status_text(tr)
+        if not status:
+            m = re.search(TEST_VERDICT_RE, joined, re.I)
+            if m:
+                status = m.group(1)
+        if not status and not _cell_time(joined):
+            continue
+        add(idx, status, _cell_time(joined), _cell_memory(joined))
+
+    if not tests:
+        text = strip_html(page or "")
+        for m in re.finditer(
+            rf"(?:#|测试点)\s*(\d{{1,3}})\b\s*[:.\s]+{TEST_VERDICT_RE}"
+            r"(?:\s+(\d+(?:\.\d+)?\s*ms))?"
+            r"(?:\s+(\d+(?:\.\d+)?\s*(?:KB|KiB|MB|MiB)))?",
+            text,
+            re.I,
+        ):
+            add(m.group(1), m.group(2), m.group(3) or "", m.group(4) or "")
+        prog = re.search(
+            r"(?:Judging(?:\s+on)?\s+test|评测(?:中)?(?:到)?(?:第)?(?:测试点)?)\s*#?\s*(\d{1,3})\b",
+            text,
+            re.I,
+        )
+        if prog and valid_idx(prog.group(1)) and prog.group(1) not in seen:
+            add(prog.group(1), "Judging", "", "")
+    tests.sort(key=lambda t: int(t["id"]) if str(t["id"]).isdigit() else 10**9)
+    return tests
+
+
+def _is_ac_status(status: str) -> bool:
+    low = (status or "").lower()
+    return ("accepted" in low or "正确" in low) and "wrong" not in low
+
+
+def parse_submission_detail(page: str, sid: str = "") -> dict:
+    head, details = _split_submission_html(page)
+    overall = parse_submission_status(head)
+    tests = parse_submission_tests(details, sid=sid)
+    if not tests:
+        tests = parse_submission_tests(page, sid=sid)
+    current = tests[-1] if tests else None
+    tests_pending = bool(tests) and any(t.get("pending") for t in tests)
+    tests_done = bool(tests) and not tests_pending
+    pending = bool(overall.get("pending"))
+    if tests_pending:
+        pending = True
+    if tests_done:
+        pending = False
+        if overall.get("pending") or _test_pending(overall.get("status") or ""):
+            fails = [t for t in tests if not _is_ac_status(t.get("status") or "")]
+            if fails:
+                overall = dict(overall)
+                overall["status"] = fails[0]["status"]
+                overall["pending"] = False
+                if fails[0].get("time"):
+                    overall["time"] = fails[0]["time"]
+                if fails[0].get("memory"):
+                    overall["memory"] = fails[0]["memory"]
+            else:
+                overall = dict(overall)
+                overall["status"] = "Accepted"
+                overall["pending"] = False
+    return {
+        "overall": overall,
+        "tests": tests,
+        "current": current,
+        "pending": pending,
+        "judged": len([t for t in tests if not t.get("pending")]),
+    }
+
+
+def md5_hex(s: str) -> str:
+    return hashlib.md5(s.encode("utf-8")).hexdigest()
+
+
+def hmac_md5_hex(key: str, data: str) -> str:
+    return hmac.new(key.encode("utf-8"), data.encode("utf-8"), hashlib.md5).hexdigest()
+
+
+def make_client(cfg: dict, contest: Optional[dict] = None, debug: bool = False) -> Client:
+    site = (contest or {}).get("site") or cfg.get("site") or DEFAULT_SITE
+    acc = get_account(cfg, site)
+    cookie = acc.get("cookie") or ""
+    ua = acc.get("user_agent") or cfg.get("user_agent") or DEFAULT_UA
+    if not cookie:
+        hint = f"{SUBMIT_PYTHON_CLI} login" + (" cf" if is_codeforces(str(site)) else "")
+        die(
+            f"尚未登录 {site}。先运行: {hint}\n"
+            f"配置文件: {global_config_path()}"
+        )
+    return Client(site, cookie=cookie, user_agent=ua, debug=debug)
+
+
+def require_contest() -> Tuple[Path, dict]:
+    path = find_contest_file()
+    if path:
+        return path, load_json(path)
+    cfg = load_global()
+    cached = cfg.get("contest")
+    if isinstance(cached, dict) and cached.get("problems"):
+        return global_config_path(), cached
+    try:
+        uid = input("比赛 UID: ").strip()
+    except EOFError:
+        uid = ""
+    if not uid:
+        die(f"需要比赛 UID。先执行: {SUBMIT_PYTHON_CLI} 1234")
+    data = bind_contest(uid)
+    return Path.cwd() / CONTEST_FILE, data
+
+
+def copy_self_to(dest_dir: Path) -> Optional[Path]:
+    src = Path(__file__).resolve()
+    dest = dest_dir / "submit"
+    if dest.resolve() == src:
+        return dest
+    data = src.read_bytes()
+    if dest.is_file():
+        try:
+            if dest.read_bytes() == data:
+                return dest
+        except OSError:
+            pass
+    dest.write_bytes(data)
+    try:
+        dest.chmod(dest.stat().st_mode | 0o111)
+    except OSError:
+        pass
+    return dest
+
+
+def _cookies_to_header(cookies) -> str:
+    pairs = []
+    for item in cookies or []:
+        name = value = None
+        if isinstance(item, dict):
+            name, value = item.get("name"), item.get("value")
+        else:
+            name = getattr(item, "name", None)
+            value = getattr(item, "value", None)
+        if name and value is not None:
+            pairs.append(f"{name}={value}")
+    return "; ".join(pairs)
+
+
+def _wait_html_logged_in(get_html_url, timeout: int = 900) -> Tuple[str, str]:
+    deadline = time.time() + timeout
+    last_html, last_url = "", ""
+    while time.time() < deadline:
+        try:
+            last_html, last_url = get_html_url()
+        except Exception as exc:
+            die(f"登录窗口已关闭或浏览器退出 ({exc})")
+        if looks_logged_in(last_html, last_url):
+            return last_html, last_url
+        time.sleep(0.7)
+    die(f"等待登录超时（15 分钟）。请重新执行 {SUBMIT_CLI} login")
+    raise AssertionError
+
+
+def _which(cmd: str) -> Optional[str]:
+    from shutil import which
+    return which(cmd)
+
+
+def _linux_display_ok() -> bool:
+    if os.name == "nt":
+        return True
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
+def _chrome_like_options(binary: Optional[str] = None, profile: Optional[Path] = None):
+    from selenium.webdriver.chrome.options import Options
+    opts = Options()
+    for arg in (
+        "--no-sandbox",
+        "--disable-dev-shm-usage",
+        "--disable-gpu",
+        "--disable-software-rasterizer",
+        "--disable-extensions",
+        "--window-size=1100,820",
+        "--disable-blink-features=AutomationControlled",
+        "--remote-allow-origins=*",
+    ):
+        opts.add_argument(arg)
+    if profile:
+        opts.add_argument(f"--user-data-dir={str(profile)}")
+    if binary:
+        opts.binary_location = binary
+    try:
+        opts.add_experimental_option("excludeSwitches", ["enable-automation"])
+    except Exception:
+        pass
+    return opts
+
+
+def _selenium_try_chrome(binary: Optional[str] = None) -> object:
+    from selenium import webdriver
+    profile = xdg_config_dir() / "browser-profile-chrome"
+    profile.mkdir(parents=True, exist_ok=True)
+    opts = _chrome_like_options(binary=binary, profile=profile)
+    return webdriver.Chrome(options=opts)
+
+
+def _selenium_try_firefox(binary: Optional[str] = None) -> object:
+    from selenium import webdriver
+    from selenium.webdriver.firefox.options import Options as FirefoxOptions
+    opts = FirefoxOptions()
+    if binary:
+        opts.binary_location = binary
+    return webdriver.Firefox(options=opts)
+
+
+def _login_selenium(site: str) -> Optional[Tuple[str, str, str]]:
+    try:
+        from selenium import webdriver
+    except ImportError:
+        return None
+
+    if not _linux_display_ok():
+        warn("当前没有图形界面（DISPLAY 为空）。请在虚拟机桌面终端运行，不要用纯 SSH。")
+        return None
+
+    attempts = []
+    chrome_bin = (
+        _which("google-chrome-stable")
+        or _which("google-chrome")
+        or _which("chromium")
+        or _which("chromium-browser")
+    )
+    firefox_bin = _which("firefox") or _which("firefox-esr")
+    if chrome_bin:
+        attempts.append(("Chrome/Chromium", lambda b=chrome_bin: _selenium_try_chrome(b)))
+    attempts.append(("Chrome for Testing", lambda: _selenium_try_chrome(None)))
+    if firefox_bin:
+        attempts.append(("Firefox", lambda b=firefox_bin: _selenium_try_firefox(b)))
+    else:
+        attempts.append(("Firefox", lambda: _selenium_try_firefox(None)))
+
+    last_err = None
+    driver = None
+    used = ""
+    for name, factory in attempts:
+        try:
+            info(f"正在启动 {name} ...")
+            driver = factory()
+            used = name
+            break
+        except Exception as exc:
+            last_err = exc
+            warn(f"{name} 启动失败: {exc}")
+            driver = None
+
+    if driver is None:
+        warn(f"未能启动浏览器: {last_err}")
+        warn("Linux 虚拟机请安装 Firefox 后再试:")
+        warn("  sudo apt install firefox")
+        return None
+
+    info(f"已弹出 {used} 窗口，请在窗口里登录 QOJ（Cloudflare 也在窗口里完成）")
+    info("登录成功后窗口会自动关闭")
+    try:
+        try:
+            driver.set_window_size(1100, 820)
+        except Exception:
+            pass
+        driver.get(site.rstrip("/") + "/")
+        html, url = _wait_html_logged_in(
+            lambda: (driver.page_source, driver.current_url)
+        )
+        ua = driver.execute_script("return navigator.userAgent") or DEFAULT_UA
+        cookie = _cookies_to_header(driver.get_cookies())
+        return cookie, ua, html
+    finally:
+        try:
+            driver.quit()
+        except Exception:
+            pass
+
+
+def _login_playwright(site: str) -> Optional[Tuple[str, str, str]]:
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return None
+
+    profile = str(xdg_config_dir() / "playwright-profile")
+    Path(profile).mkdir(parents=True, exist_ok=True)
+    info("已弹出浏览器窗口，请在窗口里登录 QOJ（Cloudflare 验证也在窗口里完成）")
+    info("登录成功后窗口会自动关闭")
+    try:
+        with sync_playwright() as p:
+            context = p.chromium.launch_persistent_context(
+                profile,
+                headless=False,
+                viewport={"width": 1100, "height": 800},
+            )
+            page = context.pages[0] if context.pages else context.new_page()
+            page.goto(site.rstrip("/") + "/", wait_until="domcontentloaded")
+            html, url = _wait_html_logged_in(
+                lambda: (page.content(), page.url)
+            )
+            ua = page.evaluate("navigator.userAgent") or DEFAULT_UA
+            cookie = _cookies_to_header(context.cookies())
+            context.close()
+            return cookie, ua, html
+    except Exception as exc:
+        warn(f"Playwright 登录失败: {exc}")
+        return None
+
+
+def _login_webview(site: str) -> Optional[Tuple[str, str, str]]:
+    try:
+        import webview
+    except ImportError:
+        return None
+
+    result: dict = {}
+    storage = xdg_config_dir() / "webview"
+    storage.mkdir(parents=True, exist_ok=True)
+
+    def on_ready():
+        window = webview.windows[0]
+
+        def watcher():
+            try:
+                html, url = _wait_html_logged_in(
+                    lambda: (
+                        window.evaluate_js(
+                            "document.documentElement ? document.documentElement.outerHTML : ''"
+                        )
+                        or "",
+                        window.get_current_url() or "",
+                    )
+                )
+                ua = window.evaluate_js("navigator.userAgent") or DEFAULT_UA
+                cookies = []
+                try:
+                    cookies = window.get_cookies() or []
+                except Exception:
+                    pass
+                result["html"] = html
+                result["url"] = url
+                result["ua"] = ua
+                result["cookie"] = _cookies_to_header(cookies)
+            except SystemExit as exc:
+                result["error"] = str(exc)
+            except Exception as exc:
+                result["error"] = str(exc)
+            try:
+                window.destroy()
+            except Exception:
+                pass
+
+        threading.Thread(target=watcher, daemon=True).start()
+
+    info("已弹出登录窗口，请在窗口里登录 QOJ")
+    info("登录成功后窗口会自动关闭")
+    webview.create_window(
+        "QOJ 登录",
+        site.rstrip("/") + "/",
+        width=1100,
+        height=820,
+    )
+    try:
+        webview.start(
+            on_ready,
+            private_mode=False,
+            storage_path=str(storage),
+        )
+    except TypeError:
+        webview.start(on_ready)
+    if result.get("error") and not result.get("cookie"):
+        warn(result["error"])
+        return None
+    if not result.get("cookie"):
+        return None
+    return result["cookie"], result.get("ua") or DEFAULT_UA, result.get("html") or ""
+
+
+def _free_port() -> int:
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    return port
+
+
+def _recvn(sock: socket.socket, n: int) -> bytes:
+    buf = b""
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("CDP 连接已断开")
+        buf += chunk
+    return buf
+
+
+def _ws_connect(ws_url: str, timeout: int = 8) -> socket.socket:
+    parsed = urlparse(ws_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "wss" else 80)
+    path = parsed.path or "/"
+    if parsed.query:
+        path += "?" + parsed.query
+    sock = socket.create_connection((host, port), timeout=timeout)
+    key = base64.b64encode(os.urandom(16)).decode("ascii")
+    req = (
+        f"GET {path} HTTP/1.1\r\n"
+        f"Host: {host}:{port}\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Key: {key}\r\n"
+        "Sec-WebSocket-Version: 13\r\n"
+        "\r\n"
+    )
+    sock.sendall(req.encode("ascii"))
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+    if b"101" not in data.split(b"\r\n", 1)[0]:
+        sock.close()
+        raise ConnectionError("WebSocket 握手失败")
+    return sock
+
+
+def _ws_send(sock: socket.socket, text: str) -> None:
+    payload = text.encode("utf-8")
+    header = bytearray([0x81])
+    n = len(payload)
+    mask_bit = 0x80
+    if n < 126:
+        header.append(mask_bit | n)
+    elif n < 65536:
+        header.append(mask_bit | 126)
+        header += struct.pack("!H", n)
+    else:
+        header.append(mask_bit | 127)
+        header += struct.pack("!Q", n)
+    mask = os.urandom(4)
+    header += mask
+    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    sock.sendall(header + masked)
+
+
+def _ws_recv(sock: socket.socket) -> str:
+    hdr = _recvn(sock, 2)
+    opcode = hdr[0] & 0x0F
+    n = hdr[1] & 0x7F
+    masked = bool(hdr[1] & 0x80)
+    if n == 126:
+        n = struct.unpack("!H", _recvn(sock, 2))[0]
+    elif n == 127:
+        n = struct.unpack("!Q", _recvn(sock, 8))[0]
+    mask = _recvn(sock, 4) if masked else b""
+    payload = _recvn(sock, n)
+    if masked:
+        payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    if opcode == 0x8:
+        raise ConnectionError("CDP WebSocket 已关闭")
+    if opcode == 0x9:
+        return _ws_recv(sock)
+    return payload.decode("utf-8", errors="replace")
+
+
+def _cdp_rpc(sock: socket.socket, msg_id: int, method: str, params: Optional[dict] = None) -> dict:
+    body: dict = {"id": msg_id, "method": method}
+    if params:
+        body["params"] = params
+    _ws_send(sock, json.dumps(body))
+    while True:
+        raw = _ws_recv(sock)
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if data.get("id") == msg_id:
+            return data
+
+
+def _cdp_http_json(port: int, path: str):
+    with build_opener(ProxyHandler({})).open(f"http://127.0.0.1:{port}{path}", timeout=3) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _cdp_harvest(port: int, site: str) -> Tuple[str, str, str]:
+    targets = _cdp_http_json(port, "/json/list")
+    site_host = account_key(site)
+    site_port = urlparse(site).port
+    page = next(
+        (
+            item for item in targets
+            if item.get("type") == "page"
+            and item.get("webSocketDebuggerUrl")
+            and account_key(item.get("url") or "") == site_host
+            and urlparse(item["url"]).port == site_port
+        ),
+        None,
+    )
+    if page is None:
+        raise RuntimeError("没有找到当前 OJ 的浏览器标签页")
+    sock = _ws_connect(page["webSocketDebuggerUrl"])
+    try:
+        ret = _cdp_rpc(sock, 1, "Network.getCookies", {"urls": [site + "/", page["url"]]})
+        cookies = (ret.get("result") or {}).get("cookies") or []
+        ua_ret = _cdp_rpc(
+            sock,
+            2,
+            "Runtime.evaluate",
+            {"expression": "navigator.userAgent", "returnByValue": True},
+        )
+        ua = (
+            ((ua_ret.get("result") or {}).get("result") or {}).get("value")
+            or DEFAULT_UA
+        )
+        html_ret = _cdp_rpc(
+            sock,
+            3,
+            "Runtime.evaluate",
+            {
+                "expression": "document.documentElement ? document.documentElement.outerHTML : ''",
+                "returnByValue": True,
+            },
+        )
+        html = (
+            ((html_ret.get("result") or {}).get("result") or {}).get("value") or ""
+        )
+        return _cookies_to_header(cookies), str(ua), str(html)
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+def _firefox_sqlite_cookies(profile: Path, host_needles: Optional[List[str]] = None) -> Dict[str, str]:
+    src = profile / "cookies.sqlite"
+    if not src.is_file():
+        return {}
+    needles = [n.lower() for n in (host_needles or ["qoj.ac"]) if n]
+    rows: List[tuple] = []
+    try:
+        con = sqlite3.connect(f"file:{src}?mode=ro", uri=True, timeout=8)
+        try:
+            rows = con.execute("SELECT host, name, value FROM moz_cookies").fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        rows = []
+    if not rows:
+        fd, tmp = tempfile.mkstemp(suffix=".sqlite")
+        os.close(fd)
+        tmp_path = Path(tmp)
+        extras = []
+        try:
+            shutil.copy2(src, tmp_path)
+            for suffix in ("-wal", "-shm"):
+                side = Path(str(src) + suffix)
+                if side.is_file():
+                    dest = Path(str(tmp_path) + suffix)
+                    shutil.copy2(side, dest)
+                    extras.append(dest)
+            con = sqlite3.connect(str(tmp_path), timeout=8)
+            try:
+                rows = con.execute("SELECT host, name, value FROM moz_cookies").fetchall()
+            finally:
+                con.close()
+        except Exception:
+            rows = []
+        finally:
+            for path in [tmp_path, *extras]:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+    out: Dict[str, str] = {}
+    preferred: Dict[str, str] = {}
+
+    def keep(dst: Dict[str, str], name: str, value: str) -> None:
+        old = dst.get(name, "")
+        if old and (not value or len(value) < len(old)):
+            return
+        dst[name] = value
+
+    for host, name, value in rows:
+        if not name or value is None:
+            continue
+        host_s = str(host or "").lower()
+        if not any(n in host_s for n in needles):
+            continue
+        host_key = host_s.lstrip(".")
+        prefer = any(host_key == n or host_key.endswith("." + n) for n in needles)
+        if prefer:
+            keep(preferred, str(name), str(value))
+        elif str(name) not in preferred:
+            keep(out, str(name), str(value))
+    out.update(preferred)
+    return out
+
+
+def _firefox_user_agent(binary: str, profile: Path) -> str:
+    for name in ("user.js", "prefs.js"):
+        path = profile / name
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        m = re.search(r'user_pref\("general\.useragent\.override",\s*"([^"]+)"\)', text)
+        if m:
+            return m.group(1)
+    try:
+        out = subprocess.check_output(
+            [binary, "--version"],
+            timeout=5,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        m = re.search(r"Firefox\s+(\d+)", out, re.I)
+        if m:
+            ver = m.group(1)
+            os_token = "X11; Ubuntu; Linux x86_64" if Path("/etc/os-release").is_file() and "ubuntu" in Path("/etc/os-release").read_text(encoding="utf-8", errors="replace").lower() else "X11; Linux x86_64"
+            return (
+                f"Mozilla/5.0 ({os_token}; rv:{ver}.0) "
+                f"Gecko/20100101 Firefox/{ver}.0"
+            )
+    except Exception:
+        pass
+    return "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0"
+
+
+def _session_ready(cookie_header: str, html: str = "", site: str = "") -> bool:
+    if html and _is_cloudflare_block(html):
+        html = ""
+    names = cookie_names(cookie_header)
+    if is_codeforces(site):
+        return bool(cookie_header.strip() and html and looks_logged_in(html, url=site))
+    return _has_qoj_session(names) and (
+        bool(names.get("uoj_username"))
+        or any(names.get(key) for key in QOJ_REMEMBER_COOKIES)
+        or looks_logged_in(html)
+    )
+
+
+def _has_qoj_session(names: Dict[str, str]) -> bool:
+    return any(names.get(key) for key in QOJ_SESSION_COOKIES)
+
+
+QOJ_SESSION_COOKIE_NAMES = (
+    *QOJ_SESSION_COOKIES,
+    *QOJ_REMEMBER_COOKIES,
+    "uoj_username",
+    "uoj_password",
+)
+
+
+def _clear_named_cookies_sqlite(db: Path, table: str, name_col: str, host_col: str) -> bool:
+    if not db.is_file():
+        return False
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=rw", uri=True, timeout=5)
+        try:
+            placeholders = ",".join("?" * len(QOJ_SESSION_COOKIE_NAMES))
+            con.execute(
+                f"DELETE FROM {table} WHERE {name_col} IN ({placeholders})",
+                QOJ_SESSION_COOKIE_NAMES,
+            )
+            con.execute(
+                f"DELETE FROM {table} WHERE {host_col} LIKE ? AND {name_col} LIKE 'uoj%'",
+                ("%qoj.ac%",),
+            )
+            con.execute(
+                f"DELETE FROM {table} WHERE {host_col} LIKE ? AND {name_col} = 'UOJSESSID'",
+                ("%qoj.ac%",),
+            )
+            con.commit()
+            try:
+                con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+        finally:
+            con.close()
+        return True
+    except sqlite3.Error:
+        return False
+
+
+def _clear_firefox_session_restore(profile: Path) -> None:
+    if not profile.is_dir():
+        return
+    for name in (
+        "sessionstore.jsonlz4",
+        "sessionstore.js",
+        "sessionCheckpoints.json",
+        "recovery.jsonlz4",
+        "recovery.baklz4",
+    ):
+        try:
+            (profile / name).unlink(missing_ok=True)
+        except OSError:
+            pass
+    bak = profile / "sessionstore-backups"
+    if bak.is_dir():
+        for p in bak.iterdir():
+            try:
+                if p.is_file():
+                    p.unlink()
+            except OSError:
+                pass
+
+
+def _clear_qoj_session_cookies(profile: Path) -> None:
+    if not profile.is_dir():
+        return
+    _clear_named_cookies_sqlite(profile / "cookies.sqlite", "moz_cookies", "name", "host")
+    _clear_firefox_session_restore(profile)
+    for db in (
+        profile / "Cookies",
+        profile / "Default" / "Cookies",
+        profile / "Default" / "Network" / "Cookies",
+    ):
+        _clear_named_cookies_sqlite(db, "cookies", "name", "host_key")
+
+
+def _clear_host_session_cookies(profile: Path, host: str, keep: Tuple[str, ...] = ("cf_clearance",)) -> None:
+    if not profile.is_dir() or not host:
+        return
+    like = f"%{host}%"
+    keep_names = tuple(keep)
+    targets = [
+        (profile / "cookies.sqlite", "moz_cookies", "name", "host"),
+        (profile / "Cookies", "cookies", "name", "host_key"),
+        (profile / "Default" / "Cookies", "cookies", "name", "host_key"),
+        (profile / "Default" / "Network" / "Cookies", "cookies", "name", "host_key"),
+    ]
+    for db, table, name_col, host_col in targets:
+        if not db.is_file():
+            continue
+        try:
+            con = sqlite3.connect(f"file:{db}?mode=rw", uri=True, timeout=5)
+            try:
+                if keep_names:
+                    ph = ",".join("?" * len(keep_names))
+                    con.execute(
+                        f"DELETE FROM {table} WHERE {host_col} LIKE ? AND {name_col} NOT IN ({ph})",
+                        (like, *keep_names),
+                    )
+                else:
+                    con.execute(
+                        f"DELETE FROM {table} WHERE {host_col} LIKE ?",
+                        (like,),
+                    )
+                con.commit()
+                try:
+                    con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except sqlite3.Error:
+                    pass
+            finally:
+                con.close()
+        except sqlite3.Error:
+            continue
+
+
+def _forget_saved_login(cfg: dict, site: Optional[str] = None) -> str:
+    site = (site or cfg.get("site") or DEFAULT_SITE).rstrip("/")
+    key = account_key(site)
+    acc = get_account(cfg, site)
+    old = str(acc.get("username") or cfg.get("username") or "")
+    accounts = cfg.get("accounts")
+    if isinstance(accounts, dict):
+        accounts.pop(key, None)
+        cfg["accounts"] = accounts
+    if account_key(cfg.get("site") or "") == key or not is_codeforces(site):
+        if not is_codeforces(site):
+            cfg["cookie"] = ""
+            cfg["username"] = ""
+    save_global(cfg)
+    _kill_stale_login_browsers()
+    host = key or "qoj.ac"
+    if is_codeforces(site):
+        _clear_host_session_cookies(_firefox_profile_dir(), host)
+        _clear_host_session_cookies(
+            Path.home() / ".local" / "share" / "qoj-xcpc" / "chromium-profile", host
+        )
+    else:
+        _clear_qoj_session_cookies(_firefox_profile_dir())
+        _clear_qoj_session_cookies(Path.home() / ".local" / "share" / "qoj-xcpc" / "chromium-profile")
+    return old
+
+
+def _wait_debug_port(port: int, proc: subprocess.Popen, seconds: float = 20) -> bool:
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            return False
+        try:
+            _cdp_http_json(port, "/json/version")
+            return True
+        except Exception:
+            time.sleep(0.25)
+    return False
+
+
+def _browser_binaries() -> List[Tuple[str, str]]:
+    found: List[Tuple[str, str]] = []
+    seen = set()
+    firefox_paths = [
+        "/usr/lib/firefox-esr/firefox",
+        "/usr/lib/firefox/firefox",
+        "/usr/bin/firefox-esr",
+        "/usr/bin/firefox",
+        _which("firefox-esr"),
+        _which("firefox"),
+    ]
+    chrome_paths = [
+        _which("chromium"),
+        _which("chromium-browser"),
+        _which("google-chrome-stable"),
+        _which("google-chrome"),
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+    ]
+    if os.name == "nt":
+        chrome_paths.extend(
+            str(Path(root) / "Google" / "Chrome" / "Application" / "chrome.exe")
+            for key in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")
+            if (root := os.environ.get(key))
+        )
+    ranked: List[Tuple[int, str, str]] = []
+    for path in firefox_paths:
+        if not path:
+            continue
+        p = str(Path(path))
+        if not Path(p).exists() or p in seen:
+            continue
+        seen.add(p)
+        snap = 1 if "snap" in str(Path(p).resolve()).lower() else 0
+        ranked.append((snap, "firefox", p))
+    ranked.sort()
+    for _, kind, p in ranked:
+        found.append((kind, p))
+    for path in chrome_paths:
+        if not path:
+            continue
+        p = str(Path(path))
+        if Path(p).exists() and p not in seen:
+            seen.add(p)
+            found.append(("chromium", p))
+    return found
+
+
+def _firefox_profile_dir() -> Path:
+    snap_common = Path.home() / "snap" / "firefox" / "common"
+    if snap_common.is_dir():
+        dest = snap_common / "qoj-submit-profile"
+    else:
+        dest = Path.home() / ".local" / "share" / "qoj-xcpc" / "firefox-profile"
+    dest.mkdir(parents=True, exist_ok=True)
+    return dest
+
+
+def _firefox_profile_roots(binary: str = "") -> List[Path]:
+    snap = Path.home() / "snap" / "firefox" / "common" / ".mozilla" / "firefox"
+    native = Path.home() / ".mozilla" / "firefox"
+    blob = (binary or "").lower()
+    try:
+        if binary:
+            blob += " " + str(Path(binary).resolve()).lower()
+    except OSError:
+        pass
+    if "snap" in blob or (snap / "profiles.ini").is_file():
+        return [snap, native]
+    return [native, snap]
+
+
+def _parse_firefox_profiles_ini(root: Path) -> Optional[Path]:
+    ini = root / "profiles.ini"
+    if not ini.is_file():
+        return None
+    try:
+        text = ini.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    sections: List[dict] = []
+    cur: dict = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("[") and line.endswith("]"):
+            if cur:
+                sections.append(cur)
+            cur = {"_name": line[1:-1]}
+            continue
+        if "=" in line and cur:
+            key, value = line.split("=", 1)
+            cur[key.strip()] = value.strip()
+    if cur:
+        sections.append(cur)
+
+    def resolve(path: str, relative: bool) -> Optional[Path]:
+        dest = root / path if relative else Path(path)
+        if dest.is_dir() and "qoj-submit-profile" not in str(dest):
+            return dest
+        return None
+
+    for sec in sections:
+        if sec.get("Default") == "1" and sec.get("Path"):
+            found = resolve(sec["Path"], sec.get("IsRelative", "1") != "0")
+            if found:
+                return found
+    for sec in sections:
+        if str(sec.get("_name") or "").startswith("Install") and sec.get("Default"):
+            found = resolve(sec["Default"], True)
+            if found:
+                return found
+    for sec in sections:
+        if sec.get("Path"):
+            found = resolve(sec["Path"], sec.get("IsRelative", "1") != "0")
+            if found:
+                return found
+    return None
+
+
+def _iter_firefox_profiles(binary: str = "") -> List[Path]:
+    seen = set()
+    out: List[Path] = []
+    for root in _firefox_profile_roots(binary):
+        guessed = _parse_firefox_profiles_ini(root)
+        if guessed and guessed not in seen:
+            seen.add(guessed)
+            out.append(guessed)
+        if not root.is_dir():
+            continue
+        try:
+            kids = list(root.iterdir())
+        except OSError:
+            continue
+        for child in kids:
+            if not child.is_dir() or "qoj-submit-profile" in child.name:
+                continue
+            if not (child / "cookies.sqlite").is_file():
+                continue
+            if child in seen:
+                continue
+            seen.add(child)
+            out.append(child)
+    return out
+
+
+def _firefox_default_profile(binary: str = "", host: str = "") -> Optional[Path]:
+    profiles = _iter_firefox_profiles(binary)
+    if not profiles:
+        return None
+    needles = [host] if host else []
+    if host and "codeforces" in host:
+        needles = ["codeforces.com", "codeforces.org"]
+    best = None
+    best_score = -1
+    for profile in profiles:
+        names = _firefox_sqlite_cookies(profile, needles or None) if needles else {}
+        score = 0
+        if names.get("X-User") or names.get("X-User-Sha1"):
+            score += 3
+        if names.get("JSESSIONID"):
+            score += 2
+        if names.get("cf_clearance"):
+            score += 1
+        if names.get("uoj_username") or any(
+            names.get(key) for key in (*QOJ_SESSION_COOKIES, *QOJ_REMEMBER_COOKIES)
+        ):
+            score += 3
+        if score > best_score:
+            best_score = score
+            best = profile
+    if best_score > 0:
+        return best
+    return profiles[0]
+
+
+def _unlock_browser_profile(profile: Path) -> None:
+    if not profile.is_dir():
+        return
+    for name in (
+        "lock",
+        "parent.lock",
+        ".parentlock",
+        "SingletonLock",
+        "SingletonSocket",
+        "SingletonCookie",
+    ):
+        path = profile / name
+        try:
+            if path.is_file() or path.is_symlink():
+                path.unlink()
+        except OSError:
+            pass
+
+
+def _proc_cmdline(pid: int) -> str:
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return ""
+    return raw.replace(b"\0", b" ").decode("utf-8", "replace").strip()
+
+
+def _proc_comm(pid: int) -> str:
+    try:
+        return Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def _is_self_login_process(pid: int, me: int, my_exe: str) -> bool:
+    if pid <= 1 or pid == me or pid == os.getppid():
+        return True
+    cmd = _proc_cmdline(pid)
+    if not cmd:
+        return False
+    try:
+        exe = os.readlink(f"/proc/{pid}/exe")
+    except OSError:
+        exe = ""
+    blob = f"{exe} {cmd}".replace("\\", "/")
+    if my_exe:
+        try:
+            if exe and Path(exe).resolve() == Path(my_exe).resolve() and "submit" in cmd:
+                return True
+        except OSError:
+            pass
+    if "qoj-xcpc/venv" in blob and "submit" in cmd:
+        return True
+    return False
+
+
+def _is_stale_login_browser(pid: int) -> bool:
+    comm = _proc_comm(pid)
+    cmd = _proc_cmdline(pid)
+    blob = f"{comm} {cmd}"
+    if comm in ("geckodriver", "chromedriver") or "geckodriver" in cmd or "chromedriver" in cmd:
+        return True
+    if "qoj-submit-profile" in blob:
+        return True
+    if "qoj-xcpc/firefox-profile" in blob or "qoj-xcpc/chromium-profile" in blob:
+        return True
+    if "--marionette" in cmd:
+        return True
+    return False
+
+
+def _kill_stale_login_browsers() -> None:
+    if os.name == "nt" or not Path("/proc").is_dir():
+        return
+    warn("正在结束上次登录残留的 geckodriver / 独立配置 Firefox（不会关掉你日常用的 Firefox）")
+    me = os.getpid()
+    try:
+        my_exe = os.readlink(f"/proc/{me}/exe")
+    except OSError:
+        my_exe = sys.executable
+    targets: List[int] = []
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return
+    for name in names:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if _is_self_login_process(pid, me, my_exe):
+            continue
+        if _is_stale_login_browser(pid):
+            targets.append(pid)
+    for pid in targets:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    if targets:
+        time.sleep(0.8)
+        for pid in targets:
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                continue
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        time.sleep(0.4)
+
+
+def _start_ua_sniffer() -> Tuple[object, dict]:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    captured = {"ua": ""}
+
+    class SnifferServer(ThreadingHTTPServer):
+        def handle_error(self, request, client_address):
+            if not isinstance(sys.exc_info()[1], ConnectionError):
+                super().handle_error(request, client_address)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            captured["ua"] = self.headers.get("User-Agent") or captured["ua"]
+            body = (
+                "<html><body style='font-family:sans-serif;padding:2em'>"
+                "<p>已记录浏览器 User-Agent。请回到登录标签页完成验证并登录。</p>"
+                "</body></html>"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            return
+
+    httpd = SnifferServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd, captured
+
+
+def _start_real_browser(
+    kind: str,
+    binary: str,
+    site: str,
+    profile: Path,
+    port: int,
+    extra_url: str = "",
+    isolated: bool = True,
+) -> Tuple[subprocess.Popen, Path]:
+    if isolated:
+        profile.mkdir(parents=True, exist_ok=True)
+        _unlock_browser_profile(profile)
+    if is_codeforces(site):
+        url = site.rstrip("/") + "/enter"
+    else:
+        url = site.rstrip("/") + "/"
+    env = os.environ.copy()
+    log_path = (profile / "launch.log") if isolated else Path(tempfile.gettempdir()) / "qoj-cf-firefox.log"
+    if kind == "firefox" and not isolated:
+        env.pop("MOZ_NO_REMOTE", None)
+        cmd = [binary, "--new-window", url]
+    elif kind == "firefox":
+        env["MOZ_NO_REMOTE"] = "1"
+        env["MOZ_DISABLE_AUTO_SAFE_MODE"] = "1"
+        cmd = [binary, "-no-remote", "--profile", str(profile), url]
+    else:
+        cmd = [
+            binary,
+            f"--remote-debugging-port={port}",
+            "--remote-debugging-address=127.0.0.1",
+            f"--user-data-dir={profile}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-dev-shm-usage",
+            "--new-window",
+            url,
+        ]
+        if os.name != "nt":
+            cmd.insert(-2, "--no-sandbox")
+    if extra_url:
+        cmd.append(extra_url)
+    if is_codeforces(site):
+        cmd.append(site.rstrip("/") + "/profile")
+    logf = open(log_path, "wb")
+    proc = subprocess.Popen(
+        cmd,
+        stdout=logf,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+        env=env,
+    )
+    return proc, log_path
+
+
+def _login_real_browser(site: str) -> Optional[Tuple[str, str, str]]:
+    if not _linux_display_ok():
+        warn(f"当前没有图形界面。请在虚拟机桌面终端运行 {SUBMIT_PYTHON_CLI} login")
+        return None
+    binaries = _browser_binaries()
+    if not binaries:
+        warn("没有找到 firefox / chromium / chrome，请先: sudo apt install firefox")
+        return None
+
+    info("正在关闭上次登录残留的独立配置浏览器（不会关掉你日常用的 Firefox）...")
+    _kill_stale_login_browsers()
+    host = account_key(site) or "qoj.ac"
+    needles = [host]
+    if is_codeforces(site):
+        needles = ["codeforces.com", "codeforces.org"]
+    elif "qoj" in host:
+        needles = [host, "qoj.ac"]
+
+    httpd = None
+    captured = {}
+    try:
+        for kind, binary in binaries:
+            port = _free_port()
+            isolated = True
+            sniff_url = ""
+            if kind == "firefox":
+                if httpd is None:
+                    httpd, captured = _start_ua_sniffer()
+                sniff_url = f"http://127.0.0.1:{httpd.server_address[1]}/"
+                default_profile = _firefox_default_profile(binary, host)
+                if default_profile:
+                    profile = default_profile
+                    isolated = False
+                else:
+                    profile = _firefox_profile_dir()
+                    warn("没有找到日常 Firefox 配置，改用独立配置（可能被 Cloudflare 拦截）")
+            else:
+                profile = Path.home() / ".local" / "share" / "qoj-xcpc" / "chromium-profile"
+            ff_ua = _firefox_user_agent(binary, profile) if kind == "firefox" else DEFAULT_UA
+            info(f"正在打开普通 {kind}")
+            info(f"  程序: {binary}")
+            info(f"  配置: {profile}")
+            if is_codeforces(site):
+                info("请在打开的浏览器窗口完成验证，再点右上角 Enter 登录 Codeforces")
+                info("请保留窗口，检测到登录后脚本会自动继续")
+                try:
+                    import curl_cffi  # noqa: F401
+                except ImportError:
+                    warn(
+                        "未安装 curl_cffi，命令行可能仍被 Cloudflare 拦截。请先:\n"
+                        + _curl_cffi_install_hint()
+                    )
+            else:
+                info("请在打开的浏览器窗口登录 QOJ，脚本会自动检测登录状态")
+            try:
+                proc, log_path = _start_real_browser(
+                    kind, binary, site, profile, port, extra_url=sniff_url, isolated=isolated
+                )
+            except Exception as exc:
+                warn(f"启动 {binary} 失败: {exc}")
+                continue
+            keep_browser = not isolated
+            try:
+                time.sleep(2.0)
+                handed_off = keep_browser and proc.poll() is not None
+                if proc.poll() is not None and not keep_browser:
+                    tail = ""
+                    try:
+                        tail = log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
+                    except OSError:
+                        pass
+                    warn(f"{kind} 启动后立刻退出。日志:\n{tail or '(无)'}")
+                    continue
+                if handed_off:
+                    info("已在现有 Firefox 中打开标签页")
+                cdp_ok = False
+                if kind != "firefox":
+                    cdp_ok = _wait_debug_port(port, proc)
+                deadline = time.time() + 900
+                last_cookie, last_ua, last_html = "", captured.get("ua") or ff_ua, ""
+                last_hint = 0.0
+                while time.time() < deadline:
+                    if proc.poll() is not None and not keep_browser:
+                        tail = ""
+                        try:
+                            tail = log_path.read_text(encoding="utf-8", errors="replace")[-1500:]
+                        except OSError:
+                            pass
+                        warn(f"{kind} 窗口已关闭。{tail}")
+                        break
+                    cookie = ua = html = ""
+                    if cdp_ok:
+                        try:
+                            cookie, ua, html = _cdp_harvest(port, site)
+                        except Exception:
+                            cdp_ok = _wait_debug_port(port, proc, seconds=1)
+                    if not cookie and kind == "firefox":
+                        names = _firefox_sqlite_cookies(profile, needles)
+                        cookie = "; ".join(f"{k}={v}" for k, v in names.items())
+                    ua = ua or captured.get("ua") or last_ua or ff_ua
+                    if cookie and not html and kind == "firefox":
+                        try:
+                            probe = Client(site, cookie=cookie, user_agent=ua)
+                            probe_path = "/enter" if is_codeforces(site) else "/"
+                            _, _, html = probe.get(probe_path, timeout=8, retries=0, fatal=False)
+                            if html and _is_cloudflare_block(html):
+                                html = ""
+                        except Exception:
+                            html = ""
+                    ready = bool(cookie) and _session_ready(cookie, html, site=site)
+                    if ready:
+                        last_cookie, last_ua, last_html = cookie, ua, html or last_html
+                        ok(f"已检测到登录 ({account_key(site) or site})")
+                        return cookie, ua, html
+                    if cookie:
+                        last_cookie, last_ua, last_html = cookie, ua, html or last_html
+                    now = time.time()
+                    if now - last_hint > 12:
+                        names = cookie_names(cookie)
+                        if is_codeforces(site):
+                            if not names:
+                                info(f"还没读到 Codeforces Cookie。当前配置: {profile}")
+                            elif not names.get("X-User") and not names.get("X-User-Sha1"):
+                                info("已读到 Cookie，但还没有登录态。请在窗口右上角点 Enter 登录")
+                            else:
+                                info("已读到登录 Cookie，正在确认…")
+                        elif not _has_qoj_session(names):
+                            info("还没读到登录态。请在窗口里登录（含 Cloudflare）")
+                        else:
+                            info("已读到 Cookie，正在确认…")
+                        last_hint = now
+                    time.sleep(1.2)
+                if _session_ready(last_cookie, last_html, site=site):
+                    return last_cookie, last_ua, last_html
+            finally:
+                if not keep_browser:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+    finally:
+        if httpd is not None:
+            try:
+                httpd.shutdown()
+            finally:
+                httpd.server_close()
+    return None
+
+
+def login_via_browser(site: str) -> Tuple[str, str, str]:
+    got = _login_real_browser(site)
+    if got:
+        cookie, ua, html = got
+        if is_codeforces(site):
+            if _session_ready(cookie, html, site=site):
+                info("浏览器已显示登录账号，正在验证命令行会话")
+                return cookie, ua, html
+        elif _has_qoj_session(cookie_names(cookie)) or looks_logged_in(html):
+            info("已用普通浏览器完成登录")
+            return cookie, ua, html
+    hint = f"{SUBMIT_PYTHON_CLI} login" + (" cf" if is_codeforces(site) else "")
+    die(
+        f"未能用浏览器登录。请关掉弹出窗口后重试:\n"
+        f"  {hint}\n"
+        "不要用带“自动化控制”提示的窗口。"
+    )
+    raise AssertionError
+
+
+def _confirmed_cf_account(site: str, status: int, url: str, page: str,
+                          expect: str = "") -> str:
+    wanted, landed = urlparse(site), urlparse(url or "")
+    if status != 200 or _is_cloudflare_block(page):
+        return ""
+    if (wanted.scheme, wanted.netloc.casefold()) != (landed.scheme, landed.netloc.casefold()):
+        return ""
+    if re.match(r"/(?:enter|login)(?:/|$)", landed.path, re.I):
+        return ""
+    handle = extract_cf_handle(page)
+    if not handle or (expect and handle.casefold() != expect.casefold()):
+        return ""
+    return handle
+
+
+def _finalize_login(
+    cfg: dict,
+    site: str,
+    cookie: str,
+    ua: str,
+    debug: bool,
+    fallback_user: str = "",
+) -> None:
+    cookie = parse_cookie_input(cookie)
+    names = cookie_names(cookie)
+    client = Client(site, cookie=cookie, user_agent=ua, debug=debug)
+    if is_codeforces(site):
+        if not cookie.strip():
+            die("没有收到 Codeforces 登录会话，未改动已有登录配置。")
+        username = ""
+        for path in ("/", "/enter"):
+            try:
+                status, url, page = client.get(path, timeout=10, retries=0, fatal=False)
+            except (TimeoutError, OSError):
+                continue
+            username = _confirmed_cf_account(site, status, url, page, fallback_user)
+            if username:
+                break
+        if not username:
+            die(
+                "Codeforces 未确认命令行已登录，未改动已有登录配置。"
+                "请在登录窗口确认右上角显示自己的账号；比赛可在网页手动提交。"
+            )
+        save_account(cfg, site, client.cookie_header() or cookie, ua, username)
+        ok(f"已登录 {username} @ {site}（已联网验证）")
+        info(f"配置保存在 {global_config_path()}")
+        return
+    expect = names.get("uoj_username") or fallback_user or ""
+    status, url, page = client.get("/")
+    if not looks_logged_in(page, url, expect=expect):
+        extra = "/enter" if is_codeforces(site) else "/login"
+        status, url, page = client.get(extra)
+        if not looks_logged_in(page, url, expect=expect):
+            die(
+                "浏览器里看起来已经登录，但命令行请求仍未带上会话。\n"
+                f"请再试一次 {SUBMIT_CLI} login，或确认弹出的窗口里确实登录成功。"
+            )
+    username = extract_username(page) or expect or get_account(cfg, site).get("username") or ""
+    save_account(cfg, site, client.cookie_header() or cookie, ua, username)
+    ok(f"已登录 {username or '(未知用户)'} @ {site}")
+    info(f"配置保存在 {global_config_path()}")
+
+
+def _read_multiline_cookie() -> str:
+    print("Cookie（粘贴一行 header 或 JSON；输入空行结束）:")
+    lines: List[str] = []
+    while True:
+        try:
+            line = input()
+        except EOFError:
+            break
+        if not line.strip() and lines:
+            break
+        if not line.strip() and not lines:
+            return ""
+        lines.append(line)
+        blob = "\n".join(lines).strip()
+        if blob.startswith("{") and blob.count("{") <= blob.count("}"):
+            try:
+                json.loads(blob)
+                break
+            except json.JSONDecodeError:
+                continue
+        if blob.startswith("[") and blob.count("[") <= blob.count("]"):
+            try:
+                json.loads(blob)
+                break
+            except json.JSONDecodeError:
+                continue
+    return "\n".join(lines).strip()
+
+
+def _prompt_cookie_login(site: str) -> Tuple[str, str]:
+    if is_codeforces(site):
+        print(
+            "Codeforces 请用你平时能打开的浏览器登录，再把 Cookie 贴进来\n"
+            "（插件自带的 Firefox 会被 Cloudflare 卡住）。\n"
+            "\n"
+            "  1. 打开 https://codeforces.com 并登录\n"
+            "  2. F12 → Network → 刷新 → 点开任意 codeforces.com 请求\n"
+            "  3. 复制 Request Headers 里的整段 Cookie\n"
+            "     不要用 document.cookie，会缺 HttpOnly（如 JSESSIONID）\n"
+            "  4. 同一请求里再复制 User-Agent\n"
+        )
+    else:
+        print("手动粘贴 Cookie。有 cf_clearance 时必须同时提供同一浏览器的 User-Agent。")
+    cookie = _read_multiline_cookie()
+    if not cookie:
+        die("没有读到 Cookie")
+    ua_in = input("User-Agent（与 Cookie 同一浏览器；直接回车则用已保存的）: ").strip()
+    return cookie, ua_in
+
+
+def cmd_login(args: argparse.Namespace) -> None:
+    cfg = load_global()
+    if getattr(args, "oj", None) or args.site:
+        site = resolve_site(args.site or args.oj)
+    else:
+        site = (cfg.get("site") or DEFAULT_SITE).rstrip("/")
+    info(f"登录 {oj_label(site)}  ({site})")
+    ua = args.user_agent or get_account(cfg, site).get("user_agent") or cfg.get("user_agent") or DEFAULT_UA
+    cookie = args.cookie
+    if args.cookie_file:
+        cookie = Path(args.cookie_file).read_text(encoding="utf-8").strip()
+
+    want_browser = bool(getattr(args, "browser", False))
+    if not cookie and not args.username and (want_browser or not args.manual):
+        prev = get_account(cfg, site).get("username") or ""
+        if prev:
+            info(f"本地 {account_key(site)} 记录是 {prev}，将读取浏览器当前登录")
+        cookie, ua, html = login_via_browser(site)
+        fallback = (
+            extract_cf_handle(html) if is_codeforces(site)
+            else extract_username(html) or cookie_names(cookie).get("uoj_username") or ""
+        )
+        _finalize_login(cfg, site, cookie, ua, args.debug, fallback_user=fallback)
+        return
+
+    if not cookie and not args.username:
+        cookie, ua_in = _prompt_cookie_login(site)
+        if ua_in:
+            ua = ua_in
+        elif is_codeforces(site) and ua == DEFAULT_UA:
+            die("Codeforces 必须粘贴与 Cookie 同一浏览器的 User-Agent")
+    if cookie:
+        cookie = parse_cookie_input(cookie)
+        names = cookie_names(cookie)
+        if "cf_clearance" in names and ua == DEFAULT_UA:
+            die(
+                "Cookie 里有 cf_clearance，但 User-Agent 还是脚本默认值。\n"
+                "请粘贴同一浏览器的 User-Agent，或加上 --user-agent"
+            )
+        if not is_codeforces(site) and not any(
+            names.get(key) for key in (*QOJ_SESSION_COOKIES, *QOJ_REMEMBER_COOKIES)
+        ):
+            warn("没有看到 QOJ 会话 Cookie，登录可能失败")
+        if is_codeforces(site) and "JSESSIONID" not in names:
+            die(
+                "这段 Cookie 里没有 JSESSIONID，还没带上 Codeforces 登录态。\n"
+                "请用 F12 → Network → 点开任意 codeforces.com 请求 → Request Headers 里的 Cookie。\n"
+                "不要从 Application/存储面板或 document.cookie 导出（会缺 HttpOnly）。"
+            )
+        _finalize_login(
+            cfg,
+            site,
+            cookie,
+            ua,
+            args.debug,
+            fallback_user="" if is_codeforces(site) else names.get("uoj_username") or "",
+        )
+        return
+
+    if is_codeforces(site):
+        die(f"Codeforces 请用窗口登录:  {SUBMIT_PYTHON_CLI} login cf")
+
+    username = args.username or input("用户名: ").strip()
+    password = args.password or getpass.getpass("密码: ")
+    if not username or not password:
+        die("用户名和密码不能为空")
+    client = Client(site, user_agent=ua, debug=args.debug)
+    status, url, page = client.get("/login")
+    token = extract_token(page)
+    if not token:
+        warn("没有解析到 CSRF token，仍尝试登录")
+    hashed = md5_hex(password)
+    fields = {
+        "_token": token,
+        "login": "",
+        "username": username,
+        "password": hashed,
+    }
+    status, url, resp = client.post_form("/login", fields, referer=urljoin(site, "/login"))
+    if resp.strip() != "ok":
+        fields["password"] = hmac_md5_hex(token, password)
+        status, url, resp = client.post_form("/login", fields, referer=urljoin(site, "/login"))
+    if resp.strip() != "ok":
+        fields["password"] = password
+        status, url, resp = client.post_form("/login", fields, referer=urljoin(site, "/login"))
+    if resp.strip() != "ok":
+        die(
+            "用户名密码登录失败（QOJ 有 Cloudflare）。请改用窗口登录:\n"
+            f"  {SUBMIT_PYTHON_CLI} login\n服务器返回: {resp.strip()[:200]!r}"
+        )
+    status, url, home = client.get("/")
+    handle = extract_username(home) or username
+    cfg.update({
+        "site": site,
+        "cookie": client.cookie_header(),
+        "user_agent": ua,
+        "username": handle,
+    })
+    save_global(cfg)
+    ok(f"已登录 {handle} @ {site}")
+    info(f"配置保存在 {global_config_path()}")
+
+
+def cmd_logout(args: argparse.Namespace) -> None:
+    cfg = load_global()
+    if getattr(args, "oj", None):
+        site = resolve_site(args.oj)
+    else:
+        site = (cfg.get("site") or DEFAULT_SITE).rstrip("/")
+    acc = get_account(cfg, site)
+    old = acc.get("username") or cookie_names(acc.get("cookie") or "").get("uoj_username") or ""
+    _forget_saved_login(cfg, site)
+    if old:
+        ok(f"已退出 {old} @ {account_key(site)}")
+    else:
+        ok(f"已清除 {account_key(site)} 本地登录")
+    info(f"换账号:  {SUBMIT_PYTHON_CLI} login")
+
+
+def cmd_whoami(args: argparse.Namespace) -> None:
+    if getattr(args, "timeout", 15) <= 0:
+        die("--timeout 必须大于 0")
+    if args.debug:
+        print(f"DEBUG script={Path(__file__).resolve()} version={VERSION}", file=sys.stderr)
+    cfg = load_global()
+    site = (cfg.get("site") or DEFAULT_SITE).rstrip("/")
+    acc = get_account(cfg, site)
+    hint = f"{SUBMIT_PYTHON_CLI} login" + (" cf" if is_codeforces(site) else "")
+    if not acc.get("cookie"):
+        die(f"{account_key(site)} 未登录。请先: {hint}")
+    username = acc.get("username") or cookie_names(acc["cookie"]).get("uoj_username") or ""
+    if not getattr(args, "check", False):
+        ok(f"{username or '(未知账号)'} @ {site}（本地记录，未联网验证）")
+        info(f"验证登录是否有效: {SUBMIT_CLI} whoami --check")
+        return
+    client = Client(site, cookie=acc["cookie"],
+                    user_agent=acc.get("user_agent") or cfg.get("user_agent") or DEFAULT_UA,
+                    debug=args.debug)
+    info("正在验证登录状态...")
+    try:
+        status, url, page = client.get("/", timeout=getattr(args, "timeout", 15), retries=1, fatal=False)
+    except (TimeoutError, OSError) as exc:
+        die(f"登录验证失败: {exc}。网络异常，无法判断 Cookie 是否有效")
+    if _is_cloudflare_block(page) or status != 200:
+        die(f"登录验证失败（HTTP {status} 或页面被拦截），无法判断 Cookie 是否有效")
+    if is_codeforces(site):
+        username = _confirmed_cf_account(site, status, url, page, expect=username)
+        if not username:
+            die(f"Codeforces 没有确认当前账号，CLI 登录未通过。可在浏览器登录，或重新运行: {hint}")
+    else:
+        if not looks_logged_in(page, url, expect=username):
+            die(f"未能确认登录状态，请在浏览器检查或重新运行: {hint}")
+        username = extract_username(page) or username or "?"
+    ok(f"{username} @ {site}（已联网验证）")
+
+
+def parse_contest_ref(
+    raw: str, cfg: dict, site_override: Optional[str] = None
+) -> Tuple[str, str, str]:
+    text = (raw or "").strip()
+    m = re.search(r"(https?://[^/]+)/(contest|gym)/(\d+)", text)
+    if m:
+        return m.group(1).rstrip("/"), m.group(3), m.group(2)
+    if re.fullmatch(r"\d+", text):
+        if site_override:
+            site = resolve_site(site_override, cfg)
+        else:
+            site = (cfg.get("site") or DEFAULT_SITE).rstrip("/")
+        return site, text, "contest"
+    die("请输入比赛 UID，例如 1234 或 https://codeforces.com/contest/2044")
+    raise AssertionError
+
+
+def bind_contest(
+    raw: str,
+    *,
+    site: Optional[str] = None,
+    kind: Optional[str] = None,
+    template: bool = False,
+    debug: bool = False,
+    quiet: bool = False,
+) -> dict:
+    cfg = load_global()
+    site, contest_id, parsed_kind = parse_contest_ref(raw, cfg, site)
+    kind = kind or parsed_kind or "contest"
+    if kind not in ("contest", "gym"):
+        kind = "contest"
+    if is_codeforces(site):
+        contest_url = f"{site}/{kind}/{contest_id}"
+    else:
+        contest_url = f"{site}/contest/{contest_id}"
+        kind = "contest"
+    client = make_client(cfg, {"site": site}, debug=debug)
+    page = ""
+    url = contest_url
+    problems: Dict[str, dict] = {}
+    name = ""
+    if is_codeforces(site):
+        got = fetch_cf_contest_via_api(client, site, contest_id, kind)
+        if got:
+            name, problems = got
+    if not problems:
+        try:
+            status, url, page = client.get(contest_url, timeout=10, retries=0, fatal=False)
+        except (TimeoutError, OSError) as exc:
+            die(f"打开比赛页超时: {exc}")
+        expect = get_account(cfg, site).get("username") or ""
+        if not looks_logged_in(page, url, expect=expect) and (
+            "/login" in url or "/enter" in url
+        ):
+            hint = f"{SUBMIT_PYTHON_CLI} login" + (" cf" if is_codeforces(site) else "")
+            die(f"未登录或 Cookie 失效，请先 {hint}")
+        problems = parse_contest_problems(page, site, contest_id, kind)
+        if not problems:
+            hint = f"{SUBMIT_PYTHON_CLI} login" + (" cf" if is_codeforces(site) else "")
+            die(f"没有解析到题目。请确认已经登录（{hint}），且比赛 UID 正确")
+        name = parse_contest_name(page, site, contest_id)
+    expect = get_account(cfg, site).get("username") or ""
+    if not name or _is_junk_contest_name(name):
+        name = f"Contest {contest_id}"
+    username = extract_username(page) or expect
+    data = {
+        "site": site,
+        "contest_id": contest_id,
+        "contest_url": contest_url,
+        "kind": kind,
+        "name": name,
+        "username": username,
+        "problems": problems,
+    }
+    dest_dir = Path.cwd()
+    contest_path = dest_dir / CONTEST_FILE
+    save_json(contest_path, data)
+    cfg["site"] = site
+    cfg["contest"] = data
+    save_global(cfg)
+    copied = copy_self_to(dest_dir)
+    if template:
+        _write_templates(dest_dir, problems.keys())
+    if not quiet:
+        ok(f"已绑定比赛: {name}")
+        info(f"UID: {contest_id}  {contest_url}")
+        info(f"配置: {contest_path}")
+        if copied:
+            info(f"提交命令: {copied}")
+        _print_problems(problems)
+        print()
+        info(f"接下来:  {SUBMIT_PYTHON_CLI} a.cpp")
+    return data
+
+
+def cmd_init(args: argparse.Namespace) -> None:
+    bind_contest(
+        args.url,
+        site=getattr(args, "site", None),
+        template=bool(getattr(args, "template", False)),
+        debug=bool(getattr(args, "debug", False)),
+    )
+
+
+def _page_title(page: str) -> str:
+    m = re.search(r"<title>(.*?)</title>", page, re.I | re.S)
+    return strip_html(m.group(1)) if m else ""
+
+
+def _is_cloudflare_block(page: str) -> bool:
+    """True only for a full-page Cloudflare interstitial, not CF scripts on a real QOJ page."""
+    if looks_logged_in(page) or _cf_login_form(page) or re.search(
+        r'id=["\']form-login["\']', page or "", re.I
+    ):
+        return False
+    title = _page_title(page).lower()
+    if "just a moment" in title or title.strip() == "attention required!":
+        return True
+    if re.search(r'id=["\'](?:challenge-running|challenge-error-title)["\']', page, re.I):
+        return True
+    head = strip_html(page)[:500].lower()
+    if "checking your browser before accessing" in head:
+        return True
+    if "verify you are human" in head and "qoj" not in title and "codeforces" not in title:
+        return True
+    return False
+
+
+def _has_submit_form(page: str) -> bool:
+    if re.search(r"<textarea\b[^>]*name=[\"']answer_answer_editor[\"']", page, re.I):
+        return True
+    if re.search(r"<select\b[^>]*name=[\"'][^\"']*answer[^\"']*language[\"']", page, re.I):
+        return True
+    if re.search(r"<(?:input|button)\b[^>]*name=[\"']submit-answer[\"']", page, re.I):
+        return True
+    return False
+
+
+def _fetch_problem_submit_page(
+    client: Client,
+    contest: dict,
+    problem: dict,
+    on_fetch=None,
+) -> Tuple[str, int, str, str]:
+    """Return (post_url, status, final_url, html). post_url is where the Submit form posts."""
+    site = contest.get("site") or client.site
+    contest_id = str(contest.get("contest_id") or "")
+    pid = str(problem.get("id") or "")
+    base = canonical_problem_url(problem.get("url") or "")
+    if not re.search(r"/problem/\d+$", base):
+        base = f"{site.rstrip('/')}/contest/{contest_id}/problem/{pid}"
+    seen: set = set()
+    queue = problem_page_candidates(base, site, contest_id, pid)
+    last = (404, base, "")
+    best_post = base
+    best_page = ""
+    best_final = base
+    best_status = 404
+    deadline = time.monotonic() + 30
+    last_error = None
+    while queue and len(seen) < 5:
+        url = queue.pop(0)
+        if url in seen:
+            continue
+        seen.add(url)
+        if on_fetch:
+            on_fetch(url)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            status, final, page = client.get(url, timeout=min(15, remaining), retries=1, fatal=False)
+        except (TimeoutError, OSError) as exc:
+            last_error = exc
+            continue
+        last = (status, final, page)
+        for extra in iter_submit_hrefs(page, final or url):
+            if extra not in seen:
+                queue.insert(0, extra)
+        action = extract_form_action(page, final or url)
+        if status == 200 and extract_token(page) and _has_submit_form(page):
+            post_to = action or (final or url).split("#")[0]
+            return post_to, status, final, page
+        if not best_page and looks_logged_in(page, final):
+            best_post = action or (final or url).split("#")[0]
+            best_page = page
+            best_final = final
+            best_status = status
+    if best_page:
+        return best_post, best_status, best_final, best_page
+    if last_error and not last[2]:
+        raise last_error
+    status, final, page = last
+    return (final or base).split("#")[0], status, final, page
+
+
+def _explain_missing_submit(
+    status: int, url: str, page: str, contest_url: str, expect: str = ""
+) -> str:
+    title = _page_title(page)
+    snippet = re.sub(r"\s+", " ", strip_html(page))[:240]
+    lines = [f"打不开提交页 (HTTP {status}, {url})"]
+    if title:
+        lines.append(f"页面标题: {title}")
+    if _is_cloudflare_block(page):
+        lines.append(f"原因: Cloudflare 拦截。请重新: {SUBMIT_PYTHON_CLI} login")
+    elif "/login" in (url or "") or re.search(r'id=["\']form-login["\']', page, re.I):
+        lines.append(f"原因: 未登录或 Cookie 已过期。请先: {SUBMIT_PYTHON_CLI} login")
+    elif not looks_logged_in(page, url, expect=expect):
+        lines.append(f"原因: 页面看起来未登录。请: {SUBMIT_PYTHON_CLI} whoami")
+    else:
+        lines.append("题目页没有提交表单。请用浏览器打开题目，确认能看到 Submit。")
+        lines.append(f"  {url}")
+    if snippet:
+        lines.append(f"页面摘要: {snippet}")
+    return "\n".join(lines)
+
+
+def _write_templates(dest_dir: Path, letters: Iterable[str]) -> None:
+    for letter in letters:
+        path = dest_dir / f"{letter.lower()}.cpp"
+        if path.exists():
+            continue
+        path.write_text(CPP_TEMPLATE, encoding="utf-8")
+        info(f"已创建模板 {path.name}")
+
+
+def _print_problems(problems: dict) -> None:
+    print()
+    print(paint("  #   ID        Title", "1"))
+    for letter in sorted(problems, key=_problem_sort_key):
+        p = problems[letter]
+        print(f"  {letter:<3} {p['id']:<9} {p['title']}")
+
+
+def cmd_problems(args: argparse.Namespace) -> None:
+    _, contest = require_contest()
+    print(paint(contest_display_name(contest), "1"), contest.get("contest_url", ""))
+    _print_problems(contest.get("problems") or {})
+
+
+def short_verdict(value: str) -> str:
+    text = strip_html(value).strip()
+    low = re.sub(r"[_\s]+", " ", text.lower())
+    aliases = {
+        "accepted": "AC", "accept": "AC", "ok": "AC", "正确": "AC", "答案正确": "AC",
+        "wrong answer": "WA", "答案错误": "WA",
+        "time limit exceeded": "TLE", "时间超限": "TLE",
+        "memory limit exceeded": "MLE", "内存超限": "MLE",
+        "runtime error": "RE", "运行错误": "RE",
+        "compilation error": "CE", "compile error": "CE", "编译错误": "CE",
+        "output limit exceeded": "OLE", "输出超限": "OLE",
+        "judgment failed": "JE", "system error": "JE",
+        "dangerous syscall": "DGS", "restricted function": "RF",
+        "partially correct": "PC", "partial": "PC", "rejected": "REJECT",
+        "reject": "REJECT", "skipped": "SKIPPED", "challenged": "HACKED",
+        "compiling": "COMPILING", "running": "JUDGING", "judging": "JUDGING",
+        "testing": "JUDGING", "pending": "PENDING", "waiting": "PENDING",
+        "in queue": "PENDING", "queued": "PENDING", "waiting for judge": "PENDING",
+        "等待评测": "PENDING", "等待": "PENDING", "评测中": "JUDGING", "评测": "JUDGING",
+        "编译中": "COMPILING", "judgement failed": "JE", "judgement error": "JE",
+        "presentation error": "PE", "no output": "NO_OUTPUT", "cancelled": "CANCELLED",
+    }
+    for key, result in aliases.items():
+        if re.match(re.escape(key) + r"(?:$|[\s(:：.\[!])", low):
+            return result
+    m = re.match(r"^(AC|WA|TLE|MLE|RE|CE|OLE|JE|PC|RF|DGS|PE)\b", text, re.I)
+    return m.group(1).upper() if m else "UNKNOWN"
+
+
+def validate_submission_page(status: int, url: str, page: str) -> None:
+    if re.search(r"/(?:login|enter)(?:[/?#]|$)", url):
+        raise OSError(f"登录已失效，请运行 {SUBMIT_CLI} login")
+    if _is_cloudflare_block(page):
+        raise OSError("提交列表被 Cloudflare 拦截，请重新登录")
+    if status != 200:
+        raise OSError(f"提交列表 HTTP {status}")
+    if not re.search(r"<table\b", page, re.I):
+        raise OSError("未找到提交列表，无法确认是否存在提交记录")
+
+
+_cf_api_last_read = float("-inf")
+
+
+def _cf_api_target(contest: dict) -> Optional[Tuple[str, str]]:
+    """Only use the public official API for a known handle on a normal contest."""
+    p = urlparse(str(contest.get("contest_url") or ""))
+    cid = re.fullmatch(r"/contest/(\d+)/?", p.path)
+    handle = str(contest.get("username") or "").strip()
+    if (p.scheme != "https" or p.netloc.lower() != "codeforces.com" or not cid
+            or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", handle)):
+        return None
+    return cid.group(1), handle
+
+
+def _read_cf_public_status(contest: dict, start: int = 1, count: int = 50,
+                           timeout: float = 8) -> List[dict]:
+    target = _cf_api_target(contest)
+    if not target:
+        raise OSError("未配置可供查询的 Codeforces 用户名")
+    cid, handle = target
+    global _cf_api_last_read
+    pause = max(0.0, 2.05 - (time.monotonic() - _cf_api_last_read))
+    if timeout <= pause + 0.1:
+        raise TimeoutError("Codeforces API 查询时间不足")
+    if pause:
+        time.sleep(pause)
+    _cf_api_last_read = time.monotonic()
+    url = "https://codeforces.com/api/contest.status?" + urlencode({
+        "contestId": cid, "handle": handle, "from": start, "count": count,
+    })
+    try:
+        with urlopen(url, timeout=timeout - pause) as response:
+            data = json.loads(response.read())
+    except (URLError, OSError, ValueError) as exc:
+        raise OSError(f"Codeforces API 暂不可用: {exc}") from exc
+    if not isinstance(data, dict) or data.get("status") != "OK" or not isinstance(data.get("result"), list):
+        raise OSError("Codeforces API 未返回可核实的提交记录")
+    rows = []
+    for entry in data["result"]:
+        author = [str(p.get("handle") or "").lower()
+                  for p in (entry.get("author") or {}).get("members", [])]
+        problem = entry.get("problem") or {}
+        sid = str(entry.get("id") or "")
+        if (handle.lower() not in author or not sid.isdigit()
+                or str(entry.get("contestId") or problem.get("contestId") or "") != cid):
+            continue
+        code = str(entry.get("verdict") or "PENDING").upper()
+        code = {
+            "OK": "AC", "PARTIAL": "PC", "FAILED": "JE", "CRASHED": "RE",
+            "SECURITY_VIOLATED": "RF", "CHALLENGED": "HACKED",
+            "IDLENESS_LIMIT_EXCEEDED": "TLE", "INPUT_PREPARATION_CRASHED": "JE",
+        }.get(code, code)
+        clock = entry.get("creationTimeSeconds")
+        points = entry.get("points")
+        letter = str(problem.get("index") or "").upper()
+        rows.append({
+            "id": sid, "problem": letter, "problem_id": letter, "contest_id": cid,
+            "submitter": handle, "status": code,
+            "points": points if isinstance(points, (int, float)) and not isinstance(points, bool) else None,
+            "submit_ts": clock, "submit_time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(clock))
+            if isinstance(clock, (int, float)) and 0 < clock < 4102444800 else "",
+            "url_path": "/submission/" + sid, "cells": [],
+        })
+    return rows
+
+
+def _validate_cf_identity(contest: dict, url: str, page: str) -> None:
+    observed = extract_cf_handle(page)
+    expected = str(contest.get("username") or "").strip()
+    if not observed or (expected and observed.lower() != expected.lower()):
+        raise OSError("Codeforces 页面未确认是当前账号，不能把结果当成无提交。"
+                      " 请用 status --handle 用户名查询公开记录，或用浏览器打开我的提交。")
+
+
+def _row_verdict(row: dict) -> str:
+    status = short_verdict(row["status"])
+    points = row.get("points")
+    if points is not None:
+        return f"{status} ({points:.10g} points)"
+    return status
+
+
+def fetch_all_contest_submissions(client: Client, contest: dict, limit: int = 0) -> List[dict]:
+    cf = is_codeforces(contest.get("site") or "")
+    base = str(contest["contest_url"]).rstrip("/") + ("/my" if cf else "/submissions")
+    username = str(contest.get("username") or "")
+    if not cf and not username:
+        raise OSError(f"无法确定当前账号，请运行 {SUBMIT_CLI} login")
+    if cf and _cf_api_target(contest):
+        rows, start = [], 1
+        try:
+            while True:
+                size = min(100, limit - len(rows)) if limit else 100
+                new = _read_cf_public_status(contest, start=start, count=size)
+                rows.extend(row for row in new if _submission_row_matches(row, contest))
+                if len(new) < size or (limit and len(rows) >= limit):
+                    return rows
+                start += len(new)
+        except (TimeoutError, OSError):
+            pass
+    first = base if cf else base + "?" + urlencode({"submitter": username})
+    queue, visited, seen, rows = [first], set(), set(), []
+    parser = parse_cf_submission_rows if cf else parse_submission_rows
+    while queue:
+        url = queue.pop(0)
+        if url in visited:
+            continue
+        visited.add(url)
+        status, final, page = client.get(url, retries=1, fatal=False)
+        validate_submission_page(status, final, page)
+        if cf:
+            _validate_cf_identity(contest, final, page)
+        for row in parser(page):
+            if not _submission_row_matches(row, contest):
+                continue
+            if row["id"] not in seen:
+                seen.add(row["id"])
+                rows.append(row)
+        if limit and len(rows) >= limit:
+            break
+        # Follow only pagination links for this contest's submissions endpoint.
+        for href in re.findall(r'href=["\']([^"\']+)["\']', page, re.I):
+            target = urljoin(final, htmlmod.unescape(href)).split("#")[0]
+            parsed, root = urlparse(target), urlparse(base)
+            if parsed.netloc != root.netloc or parsed.scheme != root.scheme:
+                continue
+            query = dict(parse_qsl(parsed.query))
+            path_ok = parsed.path == root.path or bool(re.fullmatch(re.escape(root.path) + r"/page/\d+", parsed.path))
+            page_link = "page" in query or bool(re.search(r"/page/\d+$", parsed.path))
+            if path_ok and page_link and set(query) <= {"page", "locale", "submitter"}:
+                if not cf:
+                    query["submitter"] = username
+                    target = urlunparse(parsed._replace(query=urlencode(query)))
+                if target not in visited and target not in queue:
+                    queue.append(target)
+    rows.sort(key=lambda row: int(row["id"]), reverse=True)
+    return rows[:limit] if limit else rows
+
+
+def cmd_status(args: argparse.Namespace) -> None:
+    if args.limit < 0:
+        die("--limit 不能为负数，0 表示全部")
+    cfg = load_global()
+    _, contest = require_contest()
+    contest = dict(contest)
+    handle = getattr(args, "handle", None)
+    if handle and not is_codeforces(contest.get("site") or ""):
+        die("--handle 仅用于 Codeforces 公开记录查询")
+    contest["username"] = handle or get_account(cfg, contest.get("site") or "").get("username") or contest.get("username") or ""
+    client = make_client(cfg, contest, debug=args.debug)
+    try:
+        rows = fetch_all_contest_submissions(client, contest, args.limit)
+    except (TimeoutError, OSError) as exc:
+        die(f"读取提交列表失败: {exc}")
+    if not rows:
+        info("你在本场还没有可见提交记录")
+        return
+    print(f"{'ID':<12} {'Problem':<8} {'Status':<12} Submitted")
+    labels = {str(item["id"]): letter for letter, item in contest.get("problems", {}).items()}
+    for row in rows:
+        label = labels.get(str(row.get("problem_id")), row.get("problem_id") or "?")
+        verdict = _row_verdict(row)
+        submitted = row.get("submit_time") or "-"
+        print(f"{row['id']:<12} {label:<8} {verdict_color(f'{verdict:<12}')} {submitted}")
+
+
+def resolve_source(name: str) -> Path:
+    path = Path(name)
+    if path.is_file():
+        return path
+    if path.suffix:
+        die(f"文件不存在: {name}")
+    for ext in EXT_CANDIDATES:
+        cand = Path(name + ext)
+        if cand.is_file():
+            return cand
+        cand = Path(name.lower() + ext)
+        if cand.is_file():
+            return cand
+        cand = Path(name.upper() + ext)
+        if cand.is_file():
+            return cand
+    die(f"找不到源文件 {name} / {name}.cpp / {name}.py ...")
+    raise AssertionError
+
+
+def _problem_sort_key(letter: str):
+    text = str(letter or "").upper()
+    m = re.fullmatch(r"([A-Z]+)(\d*)", text)
+    if not m:
+        return (text, 0)
+    return (m.group(1), int(m.group(2) or 0))
+
+
+def resolve_problem_letter(token: str, problems: dict) -> Optional[str]:
+    """c1 → C1 if that problem exists, otherwise C."""
+    keys = {str(k).upper(): k for k in problems}
+    want = (token or "").strip().upper()
+    if not want:
+        return None
+    if want in keys:
+        return keys[want]
+    m = re.fullmatch(r"([A-Z]{1,2})(\d+)", want)
+    if m and m.group(1) in keys:
+        return keys[m.group(1)]
+    return None
+
+
+def letter_from_filename(path: Path, problems: dict, explicit: Optional[str]) -> str:
+    names = ", ".join(sorted(problems, key=_problem_sort_key))
+    if explicit:
+        letter = resolve_problem_letter(explicit, problems)
+        if not letter:
+            die(f"没有题目 {explicit.strip().upper()}。已有: {names}")
+        return letter
+    stem = path.stem
+    hit = resolve_problem_letter(stem, problems)
+    if hit:
+        return hit
+    m = re.match(r"^([A-Za-z]{1,2}\d*)(?:$|[^A-Za-z0-9])", stem)
+    if m:
+        hit = resolve_problem_letter(m.group(1), problems)
+        if hit:
+            return hit
+    m = re.match(r"^([A-Za-z])(\d+)", stem)
+    if m:
+        hit = resolve_problem_letter(m.group(1) + m.group(2), problems)
+        if hit:
+            return hit
+    m = re.match(r"^([A-Za-z])", stem)
+    if not m:
+        die("无法从文件名判断题号，请使用 a.cpp / c1.cpp，或加 --problem A")
+    letter = resolve_problem_letter(m.group(1), problems)
+    if not letter:
+        die(
+            f"文件 {path.name} 对应题目 {m.group(1).upper()}，但本场没有这题。\n"
+            f"已有: {names}"
+        )
+    return letter
+
+
+def submissions_list_urls(
+    contest: dict,
+    problem_id: Optional[str] = None,
+    site_wide: bool = False,
+) -> List[str]:
+    username = contest.get("username") or ""
+    site = (contest.get("site") or "").rstrip("/")
+    contest_url = contest["contest_url"].rstrip("/")
+    params = {}
+    if username:
+        params["submitter"] = username
+    if problem_id:
+        params["problem_id"] = problem_id
+    q = ("?" + urlencode(params)) if params else ""
+    urls = [contest_url + "/submissions" + q]
+    if site_wide and site:
+        urls.append(site + "/submissions" + q)
+    if problem_id:
+        params2 = dict(params)
+        params2.pop("problem_id", None)
+        q2 = ("?" + urlencode(params2)) if params2 else ""
+        urls.append(contest_url + "/submissions" + q2)
+    out: List[str] = []
+    for item in urls:
+        if item not in out:
+            out.append(item)
+    return out
+
+
+def fetch_submission_rows(
+    client: Client,
+    contest: dict,
+    problem_id: Optional[str] = None,
+    timeout: int = 10,
+    retries: int = 0,
+    site_wide: bool = False,
+) -> List[dict]:
+    last_err: Optional[BaseException] = None
+    for url in submissions_list_urls(contest, problem_id, site_wide=site_wide):
+        try:
+            status, final, page = client.get(url, timeout=timeout, retries=retries, fatal=False)
+            validate_submission_page(status, final, page)
+        except (TimeoutError, OSError) as exc:
+            last_err = exc
+            continue
+        rows = [
+            row for row in parse_submission_rows(page)
+            if _submission_row_matches(row, contest, problem_id)
+        ]
+        return rows
+    if last_err:
+        raise last_err
+    return []
+
+
+def parse_cf_submission_rows(page: str) -> List[dict]:
+    rows: List[dict] = []
+    seen = set()
+    for tm in re.finditer(r"<tr\b([^>]*)>(.*?)</tr>", page or "", re.I | re.S):
+        attrs, inner = tm.group(1), tm.group(2)
+        sid = _html_attr(attrs, "data-submission-id")
+        if not sid:
+            sm = re.search(r"/(?:contest|gym)/\d+/submission/(\d+)", inner)
+            if not sm:
+                sm = re.search(r"/submission/(\d+)", inner)
+            sid = sm.group(1) if sm else ""
+        if not sid or sid in seen:
+            continue
+        seen.add(sid)
+        pm = re.search(r"/problem/([A-Za-z][A-Za-z0-9]*)", inner)
+        letter = pm.group(1).upper() if pm else ""
+        status = ""
+        vm = re.search(
+            r'class=["\'][^"\']*verdict-[^"\']*["\'][^>]*>(.*?)</',
+            inner,
+            re.I | re.S,
+        )
+        if vm:
+            status = strip_html(vm.group(1))
+        if not status:
+            status = _uoj_status_text(inner) or "?"
+        cells = [strip_html(td) for td in re.findall(r"<td\b[^>]*>(.*?)</td>", inner, re.I | re.S)]
+        rows.append({
+            "id": sid,
+            "problem": letter,
+            "problem_id": letter,
+            "contest_id": "",
+            "submitter": "",
+            "status": status,
+            "cells": cells,
+            "submit_ts": _parse_submit_clock(cells),
+            "submit_time": submission_time_text(inner),
+            "url_path": f"/submission/{sid}",
+        })
+    return rows
+
+
+def fetch_cf_submission_rows(
+    client: Client,
+    contest: dict,
+    problem_id: Optional[str] = None,
+    timeout: int = 8,
+    retries: int = 0,
+    fallback: bool = True,
+) -> List[dict]:
+    contest_url = str(contest.get("contest_url") or "").rstrip("/")
+    deadline = time.monotonic() + timeout
+    last_err: Optional[BaseException] = None
+    want = str(problem_id or "").upper()
+    if _cf_api_target(contest):
+        try:
+            rows = _read_cf_public_status(contest, timeout=min(6.0, timeout))
+            return [r for r in rows if not want or r["problem_id"] == want]
+        except (TimeoutError, OSError) as exc:
+            last_err = exc
+    # The public /status page is not an authoritative "my submissions" fallback.
+    for url in [contest_url + "/my"]:
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("读取 Codeforces 提交记录超时")
+            status, final, page = client.get(url, timeout=remaining, retries=retries, fatal=False)
+            validate_submission_page(status, final, page)
+            _validate_cf_identity(contest, final, page)
+        except (TimeoutError, OSError) as exc:
+            last_err = exc
+            continue
+        rows = parse_cf_submission_rows(page)
+        if want:
+            rows = [r for r in rows if str(r.get("problem_id") or "").upper() == want]
+        return rows
+    if last_err:
+        raise last_err
+    return []
+
+
+def latest_ids(client: Client, contest: dict, problem_id: Optional[str] = None) -> List[str]:
+    return [
+        r["id"]
+        for r in fetch_submission_rows(client, contest, problem_id, site_wide=True)
+    ]
+
+
+def is_new_submission_id(sid: str, before: Optional[List[str]]) -> bool:
+    # None means the pre-submit list could not be read; [] means it was empty.
+    return before is not None and sid.isdigit() and (not before or int(sid) > max(int(x) for x in before))
+
+
+def wait_for_new_sid(
+    client: Client,
+    contest: dict,
+    problem_id: str,
+    before: Optional[List[str]],
+    seconds: float = 4,
+) -> Optional[str]:
+    if before is None:
+        return None
+    info("正在核对新提交记录...")
+    deadline = time.monotonic() + seconds
+    fetch = fetch_cf_submission_rows if is_codeforces(contest.get("site") or "") else fetch_submission_rows
+    while time.monotonic() < deadline:
+        remaining = deadline - time.monotonic()
+        try:
+            kwargs = {"fallback": False} if is_codeforces(contest.get("site") or "") else {"site_wide": False}
+            rows = fetch(client, contest, problem_id, timeout=min(8, remaining), retries=0, **kwargs)
+            for row in rows:
+                if is_new_submission_id(row["id"], before):
+                    return row["id"]
+        except (TimeoutError, OSError):
+            pass
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(1, remaining))
+    return None
+
+
+def format_ago(ts: float) -> str:
+    try:
+        delta = int(time.time() - ts)
+    except (TypeError, OverflowError, OSError):
+        return "?"
+    if delta < 0:
+        return "刚刚"
+    if delta < 5:
+        return "刚刚"
+    if delta < 60:
+        return f"{delta} 秒前"
+    if delta < 3600:
+        return f"{delta // 60} 分钟前"
+    if delta < 86400:
+        hours, minutes = divmod(delta // 60, 60)
+        if minutes:
+            return f"{hours} 小时 {minutes} 分钟前"
+        return f"{hours} 小时前"
+    days = delta // 86400
+    return f"{days} 天前"
+
+
+def file_mtime(path: Path) -> str:
+    try:
+        return format_ago(path.stat().st_mtime)
+    except OSError:
+        return "?"
+
+
+def cached_last_submit(contest: dict, problem_id: str) -> Tuple[str, Optional[float]]:
+    rec = (contest.get("last_submit") or {}).get(str(problem_id)) or {}
+    sid = str(rec.get("sid") or "")
+    try:
+        ts = float(rec["ts"]) if rec.get("ts") is not None else None
+    except (TypeError, ValueError):
+        ts = None
+    return sid, ts
+
+
+def remember_submit(contest_path: Path, contest: dict, problem_id: str, sid: str) -> None:
+    rec = contest.setdefault("last_submit", {})
+    rec[str(problem_id)] = {"sid": str(sid), "ts": time.time()}
+    if contest_path.name == CONTEST_FILE:
+        try:
+            save_json(contest_path, contest)
+        except OSError:
+            pass
+    cfg = load_global()
+    cached = cfg.get("contest")
+    if isinstance(cached, dict) and str(cached.get("contest_id")) == str(contest.get("contest_id")):
+        cfg["contest"] = contest
+        save_global(cfg)
+
+
+def confirm_or_abort(prompt: str = "确认提交? [Y/n] ") -> None:
+    try:
+        ans = input(prompt).strip().lower()
+    except EOFError:
+        ans = ""
+    if ans in ("n", "no", "q", "quit"):
+        die("已取消")
+
+
+def _cf_submit_preflight_error(submit_url: str, status: int, url: str,
+                               page: str, expect: str) -> str:
+    """Never confuse a public page carrying CSRF markup with a submission form."""
+    if _is_cloudflare_block(page):
+        return "提交页要求浏览器安全验证。"
+    wanted = urlparse(submit_url)
+    landed = urlparse(url or "")
+    if (landed.scheme, landed.netloc.lower()) != (wanted.scheme, wanted.netloc.lower()):
+        return "提交页跳转到了预期站点之外。"
+    if re.fullmatch(r"/(?:enter|login)/?", landed.path) or _cf_login_form(page):
+        return "提交页要求登录。"
+    if landed.path.rstrip("/") != wanted.path.rstrip("/"):
+        if landed.path == "/":
+            return "Codeforces 将提交页跳回了首页，未拿到提交表单。"
+        return "Codeforces 跳转到了其他页面，未拿到提交表单。"
+    if status != 200:
+        return f"提交页返回 HTTP {status}。"
+    who = extract_cf_handle(page)
+    if not who:
+        return "提交页未确认登录账号。"
+    if expect and who.casefold() != expect.casefold():
+        return "提交页显示的账号与当前比赛配置不匹配。"
+    if not (extract_csrf(page) or extract_token(page)):
+        return "提交页缺少校验字段。"
+    for attrs, body in re.findall(r"<form\b([^>]*)>(.*?)</form\s*>", page, re.I | re.S):
+        if not re.search(r"""\bmethod\s*=\s*(?:["']post["']|post(?:\s|$))""", attrs, re.I):
+            continue
+        if "submitSolutionFormSubmitted" not in body:
+            continue
+        if re.search(r"""\bname\s*=\s*["'](?:source|sourceFile)["']""", body, re.I):
+            return ""
+    return "页面没有可识别的 Codeforces 提交表单。"
+
+
+def _load_submit_context(
+    client: Client,
+    contest: dict,
+    problem: dict,
+    expect: str,
+    on_fetch=None,
+) -> Tuple[str, int, str, str, List[str], bool, str, Optional[float]]:
+    if is_codeforces(contest.get("site") or ""):
+        submit_url = str(contest["contest_url"]).rstrip("/") + "/submit"
+        if on_fetch:
+            on_fetch("submit")
+        last_error = ""
+        for attempt in range(2):
+            if attempt:
+                time.sleep(0.4)
+            try:
+                status, url, page = client.get(
+                    submit_url, timeout=20, retries=0, fatal=False
+                )
+            except (TimeoutError, OSError):
+                last_error = "读取提交页网络超时。"
+                continue
+            last_error = _cf_submit_preflight_error(submit_url, status, url, page, expect)
+            if not last_error:
+                return submit_url, status, url, page, [], False, "", None
+        die(f"{last_error} 未发送代码。请在浏览器打开真正的比赛提交页：{submit_url}")
+    problem_url, status, url, page = _fetch_problem_submit_page(
+        client, contest, problem, on_fetch=on_fetch
+    )
+    if _is_cloudflare_block(page):
+        die(f"被 Cloudflare 拦截。请重新: {SUBMIT_PYTHON_CLI} login")
+    if not looks_logged_in(page, url, expect=expect) and "/login" in (url or ""):
+        die(f"未登录或 Cookie 已过期。请先: {SUBMIT_PYTHON_CLI} login")
+    if status != 200 or not _has_submit_form(page):
+        die("未找到有效提交表单，请检查比赛权限或重新登录")
+    return problem_url, status, url, page, [], False, "", None
+
+
+def _submit_codeforces(
+    client: Client,
+    contest_path: Path,
+    contest: dict,
+    letter: str,
+    problem: dict,
+    code: str,
+    suffix: str,
+    explicit_lang: Optional[str],
+    problem_url: str,
+    url: str,
+    page: str,
+    before: Optional[List[str]],
+    chosen_lang: Optional[str] = None,
+) -> Optional[str]:
+    csrf = extract_csrf(page) or extract_token(page)
+    if not csrf:
+        die(f"没有拿到 CSRF token。请先: {SUBMIT_PYTHON_CLI} login cf")
+    opts = parse_select_options(page, "programTypeId")
+    parsed_field, parsed_opts = collect_language_options(page)
+    if parsed_opts:
+        opts = parsed_opts
+    if chosen_lang and (not opts or any(v == chosen_lang for v, _ in opts)):
+        lang = chosen_lang
+    elif opts:
+        lang = pick_language(opts, suffix, explicit_lang)
+    else:
+        lang = pick_language(list(DEFAULT_CF_LANGS), suffix, explicit_lang)
+    ftaa = ""
+    bfaa = ""
+    fm = re.search(r"window\._ftaa\s*=\s*['\"]([^'\"]*)['\"]", page or "")
+    bm = re.search(r"window\._bfaa\s*=\s*['\"]([^'\"]*)['\"]", page or "")
+    if fm:
+        ftaa = fm.group(1)
+    if bm:
+        bfaa = bm.group(1)
+    fields = {
+        "csrf_token": csrf,
+        "action": "submitSolutionFormSubmitted",
+        "submittedProblemIndex": letter,
+        "contestId": str(contest.get("contest_id") or ""),
+        "programTypeId": lang,
+        "source": code,
+        "tabSize": "4",
+        "sourceFile": "",
+        "sourceCodeConfirmed": "true",
+        "_tta": "594",
+    }
+    if ftaa:
+        fields["ftaa"] = ftaa
+    if bfaa:
+        fields["bfaa"] = bfaa
+    post_url = problem_url.split("?")[0] + "?csrf_token=" + csrf
+    info("正在提交...")
+    try:
+        status, resp_url, resp = client.post_form(
+            post_url, fields, referer=url or problem_url, follow_redirects=False, fatal=False
+        )
+    except TimeoutError:
+        warn("提交响应超时，正在查是否已经交上去（不要重复提交）...")
+        status, resp_url, resp = 0, "", ""
+    err = extract_cf_error(resp)
+    if err:
+        die(f"提交被拒绝: {err}")
+    if "/enter" in (resp_url or ""):
+        die(f"提交时登录已失效，请 {SUBMIT_PYTHON_CLI} login cf")
+    if status and status not in (200, 301, 302, 303):
+        die(f"Codeforces 返回 HTTP {status}，未确认新增记录。请先 status 核对，不要重复提交。")
+    sid = ""
+    # A redirect (including HTTP 200 on /my) is not proof a submission was created.
+    try:
+        _validate_cf_identity(contest, resp_url, resp)
+        rows = parse_cf_submission_rows(resp)
+    except OSError:
+        rows = []
+    want = str(letter or "").upper()
+    if want:
+        rows = [r for r in rows if str(r.get("problem_id") or "").upper() == want]
+    for row in rows:
+        if is_new_submission_id(row["id"], before):
+            sid = row["id"]
+            break
+    board = str(contest["contest_url"]).rstrip("/") + "/my"
+    if sid:
+        remember_submit(contest_path, contest, str(problem.get("id") or letter), sid)
+        ok(f"已确认新增提交 #{sid}  {letter}")
+    else:
+        warn("请求已尝试发送，但尚未确认新增提交记录。不要重复提交。")
+    info(f"评测结果见 {board}")
+    return sid or None
+
+
+def extract_cf_error(page: str) -> str:
+    texts: List[str] = []
+    for pat in (
+        r'class=["\']error[^"\']*["\'][^>]*>(.*?)</(?:span|div|td)',
+        r'for=["\']error["\'][^>]*>(.*?)</',
+        r'<span[^>]*class=["\'][^"\']*error[^"\']*["\'][^>]*>(.*?)</span>',
+    ):
+        for m in re.finditer(pat, page or "", re.I | re.S):
+            text = strip_html(m.group(1)).strip()
+            if text and text not in texts and len(text) < 300:
+                texts.append(text)
+    blob = " / ".join(texts[:3])
+    if "submitted successfully" in (page or "").lower():
+        return ""
+    return blob
+
+
+def cmd_submit(args: argparse.Namespace) -> None:
+    if not getattr(args, "no_wait", False) and getattr(args, "wait", 300) <= 0:
+        die("--wait 必须大于 0；不等待请使用 --no-wait")
+    cfg = load_global()
+    if getattr(args, "contest", None):
+        bind_contest(str(args.contest), debug=bool(args.debug), quiet=True)
+    contest_path, contest = require_contest()
+    problems = contest.get("problems") or {}
+    if not problems:
+        die(f"比赛配置里没有题目。请先: {SUBMIT_PYTHON_CLI} 1234")
+    src = resolve_source(args.file)
+    letter = letter_from_filename(src, problems, args.problem)
+    problem = problems[letter]
+    suffix = src.suffix.lower()
+    try:
+        code = src.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        code = src.read_text(encoding="gbk")
+    if not code.strip():
+        die(f"{src.name} 是空文件")
+
+    if is_codeforces(contest.get("site") or ""):
+        lang_field, options = "programTypeId", list(DEFAULT_CF_LANGS)
+    else:
+        lang_field, options = "answer_answer_language", list(DEFAULT_QOJ_LANGS)
+    lang = pick_language(options, suffix, args.lang)
+
+    try:
+        mtime = src.stat().st_mtime
+    except OSError:
+        mtime = 0.0
+    cached_sid, cached_ts = cached_last_submit(contest, problem["id"])
+
+    def print_card() -> None:
+        print(paint("== submit ==", "1"), flush=True)
+        print(f"  contest  {contest_display_name(contest)}", flush=True)
+        print(f"  problem  {letter}  {problem['title']}  (#{problem['id']})", flush=True)
+        print(f"  file     {src}", flush=True)
+        print(f"  mtime    {file_mtime(src)}", flush=True)
+        print(f"  lang     {language_label(options, lang)}", flush=True)
+
+    if args.dry_run:
+        print_card()
+        if cached_ts is not None and mtime and mtime <= cached_ts + 1:
+            warn(f"文件上次修改早于上次提交 #{cached_sid or '?'}，可能是旧代码")
+        warn("dry-run，没有真正提交")
+        return
+
+    client = make_client(cfg, contest, debug=args.debug)
+    expect = get_account(cfg, contest.get("site") or "").get("username") or contest.get("username") or ""
+    contest["username"] = expect
+    chosen_lang = lang
+    before = [cached_sid] if cached_sid else []
+    box: dict = {"data": None, "exc": None}
+
+    def _prefetch() -> None:
+        try:
+            box["data"] = _load_submit_context(client, contest, problem, expect)
+            box["loaded_at"] = time.monotonic()
+        except BaseException as exc:
+            box["exc"] = exc
+
+    worker = threading.Thread(target=_prefetch, daemon=True)
+    worker.start()
+    print_card()
+    if cached_ts is not None and mtime and mtime <= cached_ts + 1:
+        warn(f"文件上次修改早于上次提交 #{cached_sid or '?'}，可能是旧代码")
+    if not getattr(args, "yes", False):
+        confirm_or_abort()
+    if worker.is_alive():
+        info("正在打开提交页...")
+    worker.join()
+    if box["exc"] is not None:
+        exc = box["exc"]
+        if isinstance(exc, SystemExit):
+            raise exc
+        if not isinstance(exc, (TimeoutError, OSError)):
+            raise exc
+        box["data"] = None
+    if box["data"] is None or time.monotonic() - box.get("loaded_at", 0) > 60:
+        info("正在打开提交页...")
+        client._rebuild_opener()
+        try:
+            box["data"] = _load_submit_context(client, contest, problem, expect)
+        except (TimeoutError, OSError) as exc:
+            die(f"获取提交表单失败，尚未发送代码: {exc}")
+    problem_url, status, url, page, _hist, _list_timeout, _list_sid, _list_ts = box["data"]
+    if is_codeforces(contest.get("site") or "") and not (
+        extract_csrf(page) or extract_token(page)
+    ):
+        info("提交页未就绪，正在重试...")
+        client._rebuild_opener()
+        problem_url, status, url, page, _hist, _list_timeout, _list_sid, _list_ts = (
+            _load_submit_context(client, contest, problem, expect)
+        )
+    if not is_codeforces(contest.get("site") or ""):
+        current_user = extract_username(page) or expect
+        if not current_user:
+            die(f"无法确定提交账号，请重新运行 {SUBMIT_CLI} login")
+        contest["username"] = current_user
+    info("正在读取提交前记录...")
+    try:
+        fetch_rows = fetch_cf_submission_rows if is_codeforces(contest.get("site") or "") else fetch_submission_rows
+        baseline = fetch_rows(client, contest, str(problem["id"]), retries=1)
+        before = [row["id"] for row in baseline]
+    except (TimeoutError, OSError):
+        before = None
+        warn("提交前记录暂不可用，将依据服务器提交响应确认结果")
+    fresh_name = parse_contest_name(
+        page, contest.get("site") or "", str(contest.get("contest_id") or "")
+    )
+    cur_name = str(contest.get("name") or "").strip()
+    if _is_junk_contest_name(cur_name):
+        contest["name"] = (
+            fresh_name
+            if fresh_name and not _is_junk_contest_name(fresh_name)
+            else f"Contest {contest.get('contest_id') or ''}".strip()
+        )
+        save_json(contest_path, contest)
+    if is_codeforces(contest.get("site") or ""):
+        opts = parse_select_options(page, "programTypeId")
+        _, parsed_opts = collect_language_options(page)
+        if parsed_opts:
+            opts = parsed_opts
+        if opts:
+            options = opts
+            if any(v == chosen_lang for v, _ in opts):
+                lang = chosen_lang
+            else:
+                lang = pick_language(options, suffix, args.lang)
+        sid = _submit_codeforces(
+            client,
+            contest_path,
+            contest,
+            letter,
+            problem,
+            code,
+            suffix,
+            args.lang,
+            problem_url,
+            url,
+            page,
+            before,
+            chosen_lang=lang,
+        )
+        finish_submission(client, contest_path, contest, problem, sid, before, args)
+        return
+    sid = _submit_qoj(client, contest_path, contest, problem, code, suffix, args.lang,
+                problem_url, url, page, before, chosen_lang=lang)
+    finish_submission(client, contest_path, contest, problem, sid, before, args)
+
+
+def _submit_qoj(client, contest_path, contest, problem, code, suffix, explicit_lang,
+                problem_url, url, page, before, chosen_lang=None):
+    form = next((m.group(0) for m in re.finditer(r"<form\b[^>]*>.*?</form>", page, re.I | re.S)
+                 if _has_submit_form(m.group(0))), "")
+    if not form:
+        die("未找到提交表单，尚未发送代码")
+    token = extract_token(form) or extract_token(page)
+    if not token:
+        die("未找到提交 token，尚未发送代码")
+    if "answer_Anna_language" in form or "answer_Bruno_language" in form:
+        die("这是交互/通信题（Anna/Bruno），请到网页提交")
+    post_url = extract_form_action(form, url or problem_url) or problem_url
+    if urlparse(post_url).netloc != urlparse(client.site).netloc:
+        die("提交表单跳到了其他站点，尚未发送代码")
+    lang_field, options = collect_language_options(form)
+    if not options:
+        lang_field, options = "answer_answer_language", list(DEFAULT_QOJ_LANGS)
+    lang = chosen_lang if chosen_lang and any(v == chosen_lang for v, _ in options) else pick_language(options, suffix, explicit_lang)
+    fields = {}
+    for attrs in re.findall(r"<input\b([^>]*)>", form, re.I | re.S):
+        name = _html_attr(attrs, "name")
+        if name and _html_attr(attrs, "type").lower() == "hidden" and not re.search(r"\bdisabled(?:\s|=|$)", attrs, re.I):
+            fields[name] = _html_attr(attrs, "value")
+    btn_name, btn_val = extract_submit_button(form)
+    fields.update({"_token": token, lang_field: lang, "answer_answer_upload_type": "editor",
+                   "answer_answer_editor": code, btn_name: btn_val})
+    info("正在提交...")
+    status, response_url, response = 0, "", ""
+    try:
+        status, response_url, response = client.post_multipart(
+            post_url, fields, files={"answer_answer_file": ("", b"", "application/octet-stream")},
+            referer=url or post_url, timeout=30, fatal=False)
+    except (TimeoutError, OSError):
+        warn("提交响应中断，正在核对记录；不会重复发送代码")
+        client._rebuild_opener()
+    if "/login" in response_url:
+        die(f"提交时登录已失效，请运行 {SUBMIT_CLI} login")
+    errors = re.findall(r'<div\b[^>]*class=["\'][^"\']*alert-danger[^"\']*["\'][^>]*>(.*?)</div>', response, re.I | re.S)
+    if errors and status < 500:
+        die("提交被拒绝: " + " / ".join(strip_html(x) for x in errors))
+    board = str(contest["contest_url"]).rstrip("/") + "/submissions"
+    target = urlparse(response_url)
+    same_site = target.netloc == urlparse(client.site).netloc
+    direct = re.fullmatch(r"/(?:contest/\d+/)?submission/(\d+)/?", target.path) if same_site else None
+    sid = direct.group(1) if direct and 200 <= status < 400 else None
+    acknowledged = same_site and status in (301, 302, 303) and target.path.rstrip("/") == urlparse(board).path
+    if not sid and not acknowledged:
+        sid = wait_for_new_sid(client, contest, str(problem["id"]), before, seconds=20)
+    if sid:
+        remember_submit(contest_path, contest, str(problem["id"]), sid)
+        ok(f"已提交 #{sid}")
+    elif acknowledged:
+        ok("服务器已接收提交")
+    else:
+        die(f"暂时无法确认提交结果（HTTP {status}）。请先 {SUBMIT_CLI} status 或打开 {board} 核对，避免重复提交")
+    info(f"评测结果见 {board}")
+    return sid
+
+
+def finish_submission(client, contest_path, contest, problem, sid, before, args):
+    if getattr(args, "no_wait", False):
+        return
+    deadline = time.monotonic() + getattr(args, "wait", 300)
+    try:
+        if not sid:
+            cf = is_codeforces(contest.get("site") or "")
+            seconds = max(0, deadline - time.monotonic())
+            sid = wait_for_new_sid(client, contest, str(problem["id"]), before,
+                                   seconds=min(12, seconds) if cf else seconds)
+            if sid:
+                remember_submit(contest_path, contest, str(problem["id"]), sid)
+                if cf:
+                    ok(f"已确认新增提交 #{sid}  {problem['id']}")
+        if not sid:
+            warn("未能确认本次提交 ID；请先 status 核对，再用 watch <ID> 跟踪，不要重复提交")
+            return
+        watch_submission(client, contest, sid, timeout=max(0, deadline - time.monotonic()))
+    except KeyboardInterrupt:
+        warn("已停止等待；可用 status 核对服务器记录")
+
+
+def fetch_submission_verdict(client, contest, sid, timeout=10):
+    deadline = time.monotonic() + timeout
+    cf = is_codeforces(contest.get("site") or "")
+    fetch = fetch_cf_submission_rows if cf else fetch_submission_rows
+    kwargs = {"fallback": False} if cf else {"site_wide": False}
+    rows = fetch(client, contest, timeout=timeout, retries=0, **kwargs)
+    for row in rows:
+        if row["id"] == sid:
+            return _row_verdict(row)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return "UNKNOWN"
+    # Older submissions may have moved beyond the first page.
+    base = contest["contest_url"] if cf else contest["site"]
+    status, url, page = client.get(base.rstrip("/") + "/submission/" + sid,
+                                    timeout=remaining, retries=0, fatal=False)
+    validate_submission_page(status, url, page)
+    head, _ = _split_submission_html(page)
+    parser = parse_cf_submission_rows if cf else parse_submission_rows
+    for row in parser(head):
+        if row["id"] == sid:
+            return short_verdict(row["status"])
+    # Do not infer an overall result from individual test results.
+    return short_verdict(_uoj_status_text(head))
+
+
+def watch_submission(client, contest: dict, sid: str, timeout: float = 300) -> bool:
+    sid = str(sid).lstrip("#")
+    if not sid.isdigit():
+        die("提交 ID 必须是数字")
+    final = {"AC", "WA", "TLE", "MLE", "RE", "CE", "OLE", "JE", "PC", "RF",
+             "DGS", "PE", "NO_OUTPUT", "CANCELLED", "SKIPPED", "HACKED", "REJECT"}
+    deadline = time.monotonic() + timeout
+    last, failed = None, False
+    info(f"正在等待 #{sid} 的评测结果（Ctrl+C 停止等待）")
+    while time.monotonic() < deadline:
+        try:
+            verdict = fetch_submission_verdict(client, contest, sid,
+                                               timeout=min(10, max(0.1, deadline - time.monotonic())))
+            failed = False
+            if verdict != last:
+                print(f"#{sid}  {verdict_color(verdict)}", flush=True)
+                last = verdict
+            if verdict.split(" ", 1)[0] in final:
+                return True
+        except (TimeoutError, OSError):
+            if not failed:
+                warn("查询暂时失败，将继续核对评测状态，不会重复提交")
+            failed = True
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(2, remaining))
+    warn(f"等待超时，#{sid} 尚未取得最终结果；可用 {SUBMIT_CLI} watch {sid} 继续查询")
+    return False
+
+
+def cmd_watch(args: argparse.Namespace) -> None:
+    if args.wait <= 0:
+        die("--wait 必须大于 0")
+    cfg = load_global()
+    _, contest = require_contest()
+    contest = dict(contest)
+    handle = getattr(args, "handle", None)
+    if handle and not is_codeforces(contest.get("site") or ""):
+        die("--handle 仅用于 Codeforces 公开记录查询")
+    contest["username"] = handle or get_account(cfg, contest.get("site") or "").get("username") or contest.get("username") or ""
+    client = make_client(cfg, contest, debug=args.debug)
+    try:
+        watch_submission(client, contest, str(args.id).lstrip("#"), timeout=args.wait)
+    except KeyboardInterrupt:
+        warn("已停止等待；可用 status 查看评测结果")
+
+
+def cmd_print(argv: List[str]) -> None:
+    candidates = [Path(__file__).resolve().parent / "print" / "printfile.py"]
+    env_root = os.environ.get("XCPC_CLI_ROOT")
+    if env_root:
+        candidates.append(Path(env_root) / "print" / "printfile.py")
+    for script in candidates:
+        if script.is_file():
+            rc = subprocess.call([sys.executable, "-X", "utf8", str(script), *argv])
+            if rc:
+                sys.exit(rc)
+            return
+    for name in ("printfile", "printfile.exe"):
+        exe = shutil.which(name)
+        if exe:
+            rc = subprocess.call([exe, *argv])
+            if rc:
+                sys.exit(rc)
+            return
+    die("未找到代码打印模块 print/printfile.py。请在 XCPC-CLI 目录中运行，或先安装 printfile。")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="submit",
+        description=f"QOJ / Codeforces 命令行提交与代码打印: {SUBMIT_CLI} a.cpp",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=f"""例子:
+  {SUBMIT_PYTHON_CLI} login
+  {SUBMIT_PYTHON_CLI} login cf
+  {SUBMIT_PYTHON_CLI} check
+  {SUBMIT_PYTHON_CLI} qoj
+  {SUBMIT_PYTHON_CLI} cf
+  {SUBMIT_PYTHON_CLI} 1234
+  {SUBMIT_PYTHON_CLI} 2044
+  {SUBMIT_PYTHON_CLI} a.cpp
+  {SUBMIT_PYTHON_CLI} status
+  {SUBMIT_PYTHON_CLI} print a.cpp -Preview
+""",
+    )
+    p.add_argument("--debug", action="store_true", help="打印 HTTP 请求")
+    p.add_argument("--version", action="version", version=f"{APP_NAME} {VERSION}")
+    sub = p.add_subparsers(dest="cmd")
+
+    pl = sub.add_parser("login", help="弹出登录窗口（推荐）")
+    pl.add_argument("oj", nargs="?", default=None, help="qoj 或 cf，默认当前选择的 OJ")
+    pl.add_argument("--site", default=None, help="OJ 地址，默认 https://qoj.ac")
+    pl.add_argument("--cookie", default=None, help="Cookie 字符串")
+    pl.add_argument("--cookie-file", default=None, help="包含 Cookie 的文件")
+    pl.add_argument("--user-agent", default=None, help="浏览器 User-Agent")
+    pl.add_argument("-u", "--username", default=None)
+    pl.add_argument("-p", "--password", default=None)
+    pl.add_argument("--manual", action="store_true", help="改用手动粘贴 Cookie")
+    pl.add_argument("--browser", action="store_true", help="强制弹出浏览器窗口登录")
+
+    po = sub.add_parser("logout", help="退出本地登录，以便换账号")
+    po.add_argument("oj", nargs="?", default=None, help="qoj 或 cf")
+    who = sub.add_parser("whoami", aliases=["check"], help="显示本地账号，或用 check 联网验证")
+    who.add_argument("--check", action="store_true", help="联网验证登录状态")
+    who.add_argument("--timeout", type=float, default=15, help="在线验证总预算（秒），默认 15")
+
+    pj = sub.add_parser("oj", help="选择或查看当前 OJ（qoj / cf）")
+    pj.add_argument("name", nargs="?", default=None, help="qoj 或 cf")
+
+    pi = sub.add_parser("init", aliases=["contest"], help="用比赛 UID 绑定比赛")
+    pi.add_argument("url", help="比赛 UID 或 URL，例如 1234 或 https://codeforces.com/contest/2044")
+    pi.add_argument("--site", default=None, help="qoj / cf / 完整站点")
+    pi.add_argument("--template", action="store_true", help="生成 a.cpp b.cpp ... 模板")
+
+    sub.add_parser("problems", aliases=["list"], help="列出题目")
+
+    ps = sub.add_parser("status", help="自己在本场的全部提交：ID、题号、状态、提交时间")
+    ps.add_argument("-n", "--limit", type=int, default=0, help="最多显示多少条，默认 0 表示全部")
+    ps.add_argument("--handle", help="Codeforces 公开记录的用户名（不用于登录）")
+
+    pw = sub.add_parser("watch", help="跟踪一次提交")
+    pw.add_argument("id", help="提交号")
+    pw.add_argument("--wait", type=int, default=300)
+    pw.add_argument("--handle", help="Codeforces 公开记录的用户名（不用于登录）")
+
+    sub.add_parser("print", help="排版打印代码或导出 PDF")
+
+    return p
+
+
+def looks_like_submit_target(arg: str) -> bool:
+    if arg.startswith("-"):
+        return False
+    commands = {
+        "login", "logout", "init", "contest", "problems", "list", "status",
+        "watch", "whoami", "check", "print", "help", "cf", "codeforces", "gym", "qoj", "oj",
+    }
+    if arg in commands:
+        return False
+    path = Path(arg)
+    if path.suffix.lower() in EXT_LANG_PREFER or path.suffix.lower() in EXT_CANDIDATES:
+        return True
+    if path.exists():
+        return True
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_\-]*", arg) and len(arg) <= 32:
+        return True
+    return False
+
+
+def main(argv: Optional[List[str]] = None) -> None:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    parser = build_parser()
+    debug = False
+    if "--debug" in argv:
+        debug = True
+        argv = [a for a in argv if a != "--debug"]
+
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        parser.print_help()
+        return
+
+    if argv[0] == "print":
+        cmd_print(argv[1:])
+        return
+
+    if looks_like_submit_target(argv[0]):
+        sp = argparse.ArgumentParser(prog="submit")
+        sp.add_argument("file")
+        sp.add_argument("-p", "--problem", default=None, help="题号，如 A")
+        sp.add_argument("-l", "--lang", default=None, help="语言，如 C++20")
+        sp.add_argument("-c", "--contest", default=None, help="比赛 UID")
+        sp.add_argument("-y", "--yes", action="store_true", help="不询问，直接提交")
+        sp.add_argument("-n", "--no-wait", action="store_true", help="提交后不等待结果")
+        sp.add_argument("--wait", type=int, default=300)
+        sp.add_argument("--dry-run", action="store_true")
+        args = sp.parse_args(argv)
+        args.debug = debug
+        cmd_submit(args)
+        return
+
+    if argv[0] in ("cf", "codeforces", "gym", "qoj"):
+        alias = "gym" if argv[0] == "gym" else ("cf" if argv[0] in ("cf", "codeforces") else "qoj")
+        kind = "gym" if argv[0] == "gym" else "contest"
+        rest = argv[1:]
+        if not rest:
+            if argv[0] == "gym":
+                die(f"用法: {SUBMIT_CLI} gym <比赛id>")
+            select_oj(alias)
+            return
+        if not re.fullmatch(r"\d+", rest[0]):
+            die(f"用法: {SUBMIT_CLI} cf <比赛id>   或   {SUBMIT_CLI} gym <比赛id>")
+        uid = rest[0]
+        rest = rest[1:]
+        template = "--template" in rest
+        rest = [a for a in rest if a != "--template"]
+        bind_contest(uid, site=resolve_site(alias), kind=kind, template=template, debug=debug)
+        if rest and looks_like_submit_target(rest[0]):
+            sp = argparse.ArgumentParser(prog="submit")
+            sp.add_argument("file")
+            sp.add_argument("-p", "--problem", default=None)
+            sp.add_argument("-l", "--lang", default=None)
+            sp.add_argument("-y", "--yes", action="store_true")
+            sp.add_argument("-n", "--no-wait", action="store_true")
+            sp.add_argument("--wait", type=int, default=300)
+            sp.add_argument("--dry-run", action="store_true")
+            args = sp.parse_args(rest)
+            args.debug = debug
+            args.contest = None
+            cmd_submit(args)
+        return
+
+    if re.fullmatch(r"\d+", argv[0]):
+        uid = argv[0]
+        rest = argv[1:]
+        template = "--template" in rest
+        rest = [a for a in rest if a != "--template"]
+        bind_contest(uid, template=template, debug=debug)
+        if rest and looks_like_submit_target(rest[0]):
+            sp = argparse.ArgumentParser(prog="submit")
+            sp.add_argument("file")
+            sp.add_argument("-p", "--problem", default=None)
+            sp.add_argument("-l", "--lang", default=None)
+            sp.add_argument("-y", "--yes", action="store_true")
+            sp.add_argument("-n", "--no-wait", action="store_true")
+            sp.add_argument("--wait", type=int, default=300)
+            sp.add_argument("--dry-run", action="store_true")
+            args = sp.parse_args(rest)
+            args.debug = debug
+            args.contest = None
+            cmd_submit(args)
+        return
+
+    args = parser.parse_args(argv)
+    args.debug = bool(getattr(args, "debug", False) or debug)
+    if args.cmd == "login":
+        args.debug = debug
+        cmd_login(args)
+    elif args.cmd == "logout":
+        cmd_logout(args)
+    elif args.cmd in ("whoami", "check"):
+        args.check = args.check or args.cmd == "check"
+        cmd_whoami(args)
+    elif args.cmd == "oj":
+        cmd_oj(args)
+    elif args.cmd in ("init", "contest"):
+        cmd_init(args)
+    elif args.cmd in ("problems", "list"):
+        cmd_problems(args)
+    elif args.cmd == "status":
+        cmd_status(args)
+    elif args.cmd == "watch":
+        cmd_watch(args)
+    else:
+        parser.print_help()
+
+
+if __name__ == "__main__":
+    main()

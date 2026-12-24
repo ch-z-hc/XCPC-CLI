@@ -1,0 +1,28 @@
+/* VS Code Print line-number/settings CSS and Highlight.js Visual Studio theme.
+ * Attribution and licenses: VSCodePrint-LICENSE.md, HighlightJS-LICENSE.
+ */
+html, body { tab-size: 4; }
+table { border: none; border-collapse: collapse; }
+.line-number {
+    border-right: thin solid silver;
+    padding-right: 0.3em;
+    text-align: right;
+    vertical-align: top;
+}
+.line-text { padding-left: 0.7em; white-space: pre-wrap; }
+.hljs, .line-number, .line-text {
+    font-family: "Maple Mono NF CN", Consolas, monospace;
+    font-size: 9pt;
+}
+.line-number, .line-text { line-height: 1em; }
+.hljs { background: transparent; color: black; }
+.hljs-comment, .hljs-quote, .hljs-variable { color: #008000; }
+.hljs-keyword, .hljs-selector-tag, .hljs-built_in, .hljs-name, .hljs-tag { color: #00f; }
+.hljs-string, .hljs-title, .hljs-section, .hljs-attribute, .hljs-literal,
+.hljs-template-tag, .hljs-template-variable, .hljs-type, .hljs-addition { color: #a31515; }
+.hljs-deletion, .hljs-selector-attr, .hljs-selector-pseudo, .hljs-meta { color: #2b91af; }
+.hljs-doctag { color: #808080; }
+.hljs-attr { color: #f00; }
+.hljs-symbol, .hljs-bullet, .hljs-link { color: #00b0e8; }
+.hljs-emphasis { font-style: italic; }
+.hljs-strong { font-weight: bold; }

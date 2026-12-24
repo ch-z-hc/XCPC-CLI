@@ -1,0 +1,2 @@
+# 代码排版渲染为 PDF（需安装 Playwright Chromium）
+playwright>=1.40

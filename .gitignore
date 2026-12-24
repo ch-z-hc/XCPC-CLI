@@ -1,0 +1,32 @@
+.venv/
+__pycache__/
+gcm-diagnose.log
+*.pyc
+*.pyo
+
+# local login / contest state
+.qoj.json
+cookie
+cookies.json
+config.json
+.env
+
+# local print runtime binaries & settings (not tracked in git)
+print/vendor/
+print/SumatraPDF*.exe
+print/SumatraPDF-settings.txt
+*.pdf
+
+# local compiled executables
+printfile.exe
+
+# local solutions
+submission/
+*.cpp
+*.cc
+*.cxx
+*.c
+*.py
+!print/printfile.py
+!tests/test_submit.py
+!tests/test_printfile.py
