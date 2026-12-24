@@ -7,13 +7,13 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
-
-from playwright.sync_api import Error as PlaywrightError, sync_playwright
+import time
 
 ROOT = Path(__file__).resolve().parent
 ASSETS = ROOT / 'assets'
 WSL_DISTRO = os.environ.get('XCPC_WSL_DISTRO', 'Ubuntu-24.04')
 WSL = [str(Path(os.environ.get('WINDIR', r'C:\Windows')) / 'System32' / 'wsl.exe'), '-d', WSL_DISTRO]
+PREVIEW_MAX_AGE_SECONDS = 24 * 60 * 60
 
 
 def find_sumatra() -> Path:
@@ -40,7 +40,31 @@ def find_sumatra() -> Path:
 
 
 def linux_path(path):
-    return subprocess.check_output(WSL + ['--exec', 'wslpath', '-a', '-u', str(path)]).decode('utf-8').strip()
+    text = str(path)
+    if (
+        len(text) >= 3
+        and text[0].isascii()
+        and text[0].isalpha()
+        and text[1] == ':'
+        and text[2] in ('\\', '/')
+    ):
+        mount_root = os.environ.get('XCPC_WSL_MOUNT_ROOT', '/mnt').rstrip('/')
+        rest = text[3:].replace('\\', '/').lstrip('/')
+        return f'{mount_root}/{text[0].lower()}/{rest}' if rest else f'{mount_root}/{text[0].lower()}'
+    return subprocess.check_output(WSL + ['--exec', 'wslpath', '-a', '-u', text]).decode('utf-8').strip()
+
+
+def cleanup_stale_previews(temp_root=None, max_age_seconds=PREVIEW_MAX_AGE_SECONDS):
+    base = Path(temp_root) if temp_root else Path(tempfile.gettempdir())
+    cutoff = time.time() - max_age_seconds
+    for entry in base.glob('code-print-*'):
+        if not entry.is_dir():
+            continue
+        try:
+            if entry.stat().st_mtime < cutoff:
+                shutil.rmtree(entry, ignore_errors=True)
+        except OSError:
+            pass
 
 
 def read_source(source):
@@ -60,6 +84,13 @@ def read_source(source):
 
 
 def render(source, destination):
+    try:
+        from playwright.sync_api import Error as PlaywrightError, sync_playwright
+    except ImportError as exc:
+        raise RuntimeError(
+            'Playwright is not installed. Run scripts\\install.ps1 or install print/requirements.txt.'
+        ) from exc
+
     text = read_source(source)
     printed_at = datetime.now(timezone(timedelta(hours=8))).strftime('%Y-%m-%d %H:%M:%S')
     header = (
@@ -68,23 +99,27 @@ def render(source, destination):
         '<span style="max-width:65%;overflow-wrap:anywhere">' + escape(source.name) + '</span>'
         '<span style="white-space:nowrap">' + printed_at + '</span></div>'
     )
+    destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='code-print-layout-') as folder:
         raw_pdf = Path(folder) / 'document.pdf'
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            page = browser.new_page()
-            page.route('**/*', lambda route: route.abort())
-            page.set_content('<!doctype html><meta charset="utf-8"><title>' + escape(source.name) + '</title>')
-            page.add_style_tag(path=str(ASSETS / 'style.css'))
-            page.add_script_tag(path=str(ASSETS / 'highlight.min.js'))
-            page.add_script_tag(path=str(ASSETS / 'render.js'))
-            page.evaluate('({text, extension}) => renderCode(text, extension)',
-                          {'text': text, 'extension': source.suffix[1:].lower()})
-            page.evaluate('document.fonts.ready')
-            page.pdf(path=str(raw_pdf), format='A4', scale=0.94, print_background=True,
-                     display_header_footer=True, header_template=header, footer_template='<span></span>',
-                     margin={'top': '18mm', 'bottom': '12mm', 'left': '12mm', 'right': '12mm'})
-            browser.close()
+        try:
+            with sync_playwright() as p:
+                browser = p.chromium.launch(headless=True)
+                page = browser.new_page()
+                page.route('**/*', lambda route: route.abort())
+                page.set_content('<!doctype html><meta charset="utf-8"><title>' + escape(source.name) + '</title>')
+                page.add_style_tag(path=str(ASSETS / 'style.css'))
+                page.add_script_tag(path=str(ASSETS / 'highlight.min.js'))
+                page.add_script_tag(path=str(ASSETS / 'render.js'))
+                page.evaluate('({text, extension}) => renderCode(text, extension)',
+                              {'text': text, 'extension': source.suffix[1:].lower()})
+                page.evaluate('document.fonts.ready')
+                page.pdf(path=str(raw_pdf), format='A4', scale=0.94, print_background=True,
+                         display_header_footer=True, header_template=header, footer_template='<span></span>',
+                         margin={'top': '18mm', 'bottom': '12mm', 'left': '12mm', 'right': '12mm'})
+                browser.close()
+        except PlaywrightError as exc:
+            raise RuntimeError(str(exc)) from exc
         subprocess.run(WSL + ['--exec',
             'gs', '-q', '-dSAFER', '-dBATCH', '-dNOPAUSE', '-sDEVICE=pdfwrite',
             '-sColorConversionStrategy=Gray', '-dProcessColorModel=/DeviceGray',
@@ -92,8 +127,11 @@ def render(source, destination):
         ], check=True, stdout=subprocess.PIPE)
 
 
-def build_parser():
-    parser = argparse.ArgumentParser(description='Print code in VS Code Print style on portrait A4.')
+def build_parser(prog=None):
+    parser = argparse.ArgumentParser(
+        prog=prog or os.environ.get('XCPC_PRINT_PROG', 'print'),
+        description='Print code in VS Code Print style on portrait A4.',
+    )
     parser.add_argument('file', type=Path)
     parser.add_argument('-Preview', '--preview', action='store_true', help='open a PDF preview without printing')
     parser.add_argument('-Printer', '--printer', '-P', help='Windows printer name (default: system default)')
@@ -106,26 +144,35 @@ def main(argv=None):
     source = args.file.resolve(strict=True)
     if not source.is_file():
         raise ValueError('Expected a text file, not a directory.')
-    destination = args.output.resolve() if args.output else Path(tempfile.mkdtemp(prefix='code-print-')) / (source.stem + '.pdf')
-    if destination.exists():
-        raise ValueError('Output already exists; choose a new PDF path.')
-    sumatra = None if args.output else find_sumatra()
-    render(source, destination)
     if args.output:
+        destination = args.output.resolve()
+        if destination.exists():
+            raise ValueError('Output already exists; choose a new PDF path.')
+        render(source, destination)
         print(destination)
-    elif args.preview:
+        return
+
+    sumatra = find_sumatra()
+    if args.preview:
+        cleanup_stale_previews()
+        destination = Path(tempfile.mkdtemp(prefix='code-print-')) / (source.stem + '.pdf')
+        render(source, destination)
         subprocess.Popen([str(sumatra), '-new-window', '-zoom', 'fit page', str(destination)])
         print(destination)
-    else:
+        return
+
+    with tempfile.TemporaryDirectory(prefix='code-print-') as folder:
+        destination = Path(folder) / (source.stem + '.pdf')
+        render(source, destination)
         target = ['-print-to', args.printer] if args.printer else ['-print-to-default']
         subprocess.run([str(sumatra), '-silent'] + target + [
             '-print-settings', 'paper=A4,portrait,fit,monochrome,simplex', str(destination),
         ], check=True)
-        print('Submitted ' + source.name + ' to the Windows print queue.')
+    print('Submitted ' + source.name + ' to the Windows print queue.')
 
 
 if __name__ == '__main__':
     try:
         main()
-    except (OSError, ValueError, subprocess.CalledProcessError, PlaywrightError) as error:
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         raise SystemExit('printfile: ' + str(error))

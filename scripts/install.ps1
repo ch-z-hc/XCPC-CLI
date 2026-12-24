@@ -1,7 +1,9 @@
 param(
     [string]$BinDir = (Join-Path $env:USERPROFILE '.local\bin'),
+    [string]$Python,
     [switch]$SkipVenv,
-    [switch]$SkipPrintDeps
+    [switch]$SkipPrintDeps,
+    [switch]$InstallBrowser
 )
 
 $ErrorActionPreference = 'Stop'
@@ -12,7 +14,13 @@ $VenvPython = Join-Path $VenvDir 'Scripts\python.exe'
 if (-not $SkipVenv) {
     if (-not (Test-Path $VenvPython)) {
         if (Get-Command uv -ErrorAction SilentlyContinue) {
-            & uv venv --python 3.13 $VenvDir
+            if ($Python) {
+                & uv venv --python $Python $VenvDir
+            } else {
+                & uv venv $VenvDir
+            }
+        } elseif ($Python) {
+            & $Python -m venv $VenvDir
         } elseif (Get-Command py -ErrorAction SilentlyContinue) {
             & py -3 -m venv $VenvDir
         } else {
@@ -33,6 +41,10 @@ if (-not $SkipVenv) {
         foreach ($r in $reqFiles) {
             & $VenvPython -m pip install -r $r
         }
+    }
+
+    if ($InstallBrowser -and -not $SkipPrintDeps) {
+        & $VenvPython -m playwright install chromium
     }
 }
 
@@ -68,4 +80,18 @@ if ($LASTEXITCODE -ne 0) {
 Write-Output "Installed XCPC-CLI launchers into $BinDir -> $RepoRoot"
 Write-Output "  submit:    $(Join-Path $BinDir 'submit.cmd')"
 Write-Output "  printfile: $launcherOut"
+
+$userPathEntries = ([Environment]::GetEnvironmentVariable('Path', 'User') -split ';') | ForEach-Object { $_.TrimEnd('\') }
+if ($userPathEntries -notcontains $BinDir.TrimEnd('\')) {
+    Write-Output "Hint: Add '$BinDir' to your User Path to run submit / printfile from any directory."
+}
+
+if (-not $SkipPrintDeps -and (Test-Path $VenvPython)) {
+    $chromiumCheck = & $VenvPython -c "import os; from playwright.sync_api import sync_playwright; p=sync_playwright().start(); path=p.chromium.executable_path; p.stop(); print('OK' if os.path.isfile(path) else path)" 2>$null
+    if ($chromiumCheck -ne 'OK') {
+        Write-Output "Hint: Playwright Chromium is not installed for this .venv yet. Run:"
+        Write-Output "  `"$VenvPython`" -m playwright install chromium"
+    }
+}
+
 Write-Output "Note: In PowerShell, keep 'function global:print { & `"`$env:USERPROFILE\.local\bin\printfile.exe`" @args }' in your profile to override Windows System32\print.exe."

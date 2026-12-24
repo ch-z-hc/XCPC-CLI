@@ -36,7 +36,7 @@ submit login
 submit check         # 联网验证登录状态
 ```
 
-- Windows 默认查找本机 Chrome（`ProgramFiles` / `ProgramFiles(x86)` / `LOCALAPPDATA`）并通过 DevTools 获取当前站点的 Cookie 与 User-Agent；Linux 优先复用日常 Firefox 会话。
+- Windows 默认依次查找本机 Chrome、Edge 与 Firefox（`ProgramFiles` / `ProgramFiles(x86)` / `LOCALAPPDATA`），Chromium 系列通过 DevTools 获取当前站点的 Cookie 与 User-Agent；Linux 优先复用日常 Firefox 会话。
 - 指定站点登录：`submit login cf` 或 `submit login qoj`。
 - 换账号：在浏览器退出后再执行 `submit login`；`submit logout` 仅清除本地保存的登录状态。
 - QOJ 兼容新版 `__Host-UOJSESSID` / `__Host-UOJREMEMBER` 与旧版 `UOJSESSID` / `uoj_remember_token` Cookie。
@@ -56,7 +56,7 @@ submit 1234                                    # QOJ 场次
 submit init https://training.qoj.ac/contest/1234
 ```
 
-也可一步绑定：`submit cf 2044`。查看当前 OJ：`submit oj`。绑定结果写入当前目录的 `.qoj.json`。
+也可一步绑定：`submit cf 2044`。查看当前 OJ：`submit oj`。绑定结果写入当前目录的 `.qoj.json`（Windows 全局安装模式下不再向比赛目录复制多余的 `submit` 副本）。
 
 ## 3. 提交与等待评测
 

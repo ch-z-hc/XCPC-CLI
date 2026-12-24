@@ -1,5 +1,2 @@
-# 浏览器登录（可选；未安装时仍可用本机浏览器弹窗或 --manual）
-selenium>=4.18
-
 # QOJ / Codeforces 浏览器兼容 TLS（含 Firefox / Chrome 模拟）
 curl_cffi>=0.11

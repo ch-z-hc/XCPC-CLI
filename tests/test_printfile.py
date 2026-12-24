@@ -3,6 +3,7 @@ import importlib.util
 import io
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -50,6 +51,61 @@ class PrintfileTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'plain text'):
                 pf.read_source(binary)
 
+    def test_linux_path_fast_drive_conversion_and_unc_fallback(self):
+        with patch.object(pf.subprocess, 'check_output') as run_wsl:
+            self.assertEqual(
+                pf.linux_path(r'D:\Program Files\Projects\XCPC-CLI\a.cpp'),
+                '/mnt/d/Program Files/Projects/XCPC-CLI/a.cpp',
+            )
+            self.assertEqual(pf.linux_path('C:\\'), '/mnt/c')
+            run_wsl.assert_not_called()
+
+        with patch.object(pf.subprocess, 'check_output', return_value=b'/home/user/a.cpp\n') as run_wsl:
+            self.assertEqual(pf.linux_path(r'\\wsl$\Ubuntu-24.04\home\user\a.cpp'), '/home/user/a.cpp')
+            run_wsl.assert_called_once()
+
+    def test_cleanup_stale_previews_only_removes_old_dirs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old_dir = Path(tmp) / 'code-print-old'
+            new_dir = Path(tmp) / 'code-print-new'
+            other_dir = Path(tmp) / 'unrelated-old'
+            for d in (old_dir, new_dir, other_dir):
+                d.mkdir()
+                (d / 'a.pdf').write_bytes(b'%PDF-1.4')
+            stale_ts = time.time() - 7200
+            os.utime(old_dir, (stale_ts, stale_ts))
+            os.utime(other_dir, (stale_ts, stale_ts))
+
+            pf.cleanup_stale_previews(temp_root=tmp, max_age_seconds=3600)
+            self.assertFalse(old_dir.exists())
+            self.assertTrue(new_dir.exists())
+            self.assertTrue(other_dir.exists())
+
+    def test_direct_print_cleans_up_temp_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'a.cpp'
+            src.write_text('int main() {}\n', encoding='utf-8')
+            fake_sumatra = Path(tmp) / 'SumatraPDF.exe'
+            fake_sumatra.write_bytes(b'MZ')
+            rendered_paths = []
+
+            def fake_render(source, dest):
+                rendered_paths.append(dest)
+                dest.write_bytes(b'%PDF-1.4')
+
+            buf = io.StringIO()
+            with patch.object(pf, 'find_sumatra', return_value=fake_sumatra), \
+                    patch.object(pf, 'render', side_effect=fake_render), \
+                    patch.object(pf.subprocess, 'run') as run_sumatra, \
+                    contextlib.redirect_stdout(buf):
+                pf.main([str(src)])
+
+            self.assertEqual(len(rendered_paths), 1)
+            self.assertFalse(rendered_paths[0].exists())
+            self.assertFalse(rendered_paths[0].parent.exists())
+            run_sumatra.assert_called_once()
+            self.assertIn('Submitted a.cpp', buf.getvalue())
+
     def test_find_sumatra_env_override_and_missing(self):
         with tempfile.TemporaryDirectory() as tmp:
             fake = Path(tmp) / 'SumatraPDF.exe'
@@ -67,7 +123,7 @@ class PrintfileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / 'a.cpp'
             src.write_text('int main() { return 0; }\n', encoding='utf-8')
-            out_pdf = Path(tmp) / 'out.pdf'
+            out_pdf = Path(tmp) / 'nested' / 'out.pdf'
             render_mock = Mock()
             buf = io.StringIO()
             with patch.object(pf, 'render', render_mock), \
@@ -88,6 +144,10 @@ class PrintfileTests(unittest.TestCase):
             existing.write_bytes(b'%PDF-1.4')
             with self.assertRaisesRegex(ValueError, 'Output already exists'):
                 pf.main([str(src), '--output', str(existing)])
+
+    def test_parser_prog_uses_env_override(self):
+        with patch.dict(os.environ, {'XCPC_PRINT_PROG': 'submit print'}):
+            self.assertEqual(pf.build_parser().prog, 'submit print')
 
 
 if __name__ == '__main__':

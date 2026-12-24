@@ -2242,21 +2242,6 @@ def _cookies_to_header(cookies) -> str:
     return "; ".join(pairs)
 
 
-def _wait_html_logged_in(get_html_url, timeout: int = 900) -> Tuple[str, str]:
-    deadline = time.time() + timeout
-    last_html, last_url = "", ""
-    while time.time() < deadline:
-        try:
-            last_html, last_url = get_html_url()
-        except Exception as exc:
-            die(f"登录窗口已关闭或浏览器退出 ({exc})")
-        if looks_logged_in(last_html, last_url):
-            return last_html, last_url
-        time.sleep(0.7)
-    die(f"等待登录超时（15 分钟）。请重新执行 {SUBMIT_CLI} login")
-    raise AssertionError
-
-
 def _which(cmd: str) -> Optional[str]:
     from shutil import which
     return which(cmd)
@@ -2266,215 +2251,6 @@ def _linux_display_ok() -> bool:
     if os.name == "nt":
         return True
     return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
-
-
-def _chrome_like_options(binary: Optional[str] = None, profile: Optional[Path] = None):
-    from selenium.webdriver.chrome.options import Options
-    opts = Options()
-    for arg in (
-        "--no-sandbox",
-        "--disable-dev-shm-usage",
-        "--disable-gpu",
-        "--disable-software-rasterizer",
-        "--disable-extensions",
-        "--window-size=1100,820",
-        "--disable-blink-features=AutomationControlled",
-        "--remote-allow-origins=*",
-    ):
-        opts.add_argument(arg)
-    if profile:
-        opts.add_argument(f"--user-data-dir={str(profile)}")
-    if binary:
-        opts.binary_location = binary
-    try:
-        opts.add_experimental_option("excludeSwitches", ["enable-automation"])
-    except Exception:
-        pass
-    return opts
-
-
-def _selenium_try_chrome(binary: Optional[str] = None) -> object:
-    from selenium import webdriver
-    profile = xdg_config_dir() / "browser-profile-chrome"
-    profile.mkdir(parents=True, exist_ok=True)
-    opts = _chrome_like_options(binary=binary, profile=profile)
-    return webdriver.Chrome(options=opts)
-
-
-def _selenium_try_firefox(binary: Optional[str] = None) -> object:
-    from selenium import webdriver
-    from selenium.webdriver.firefox.options import Options as FirefoxOptions
-    opts = FirefoxOptions()
-    if binary:
-        opts.binary_location = binary
-    return webdriver.Firefox(options=opts)
-
-
-def _login_selenium(site: str) -> Optional[Tuple[str, str, str]]:
-    try:
-        from selenium import webdriver
-    except ImportError:
-        return None
-
-    if not _linux_display_ok():
-        warn("当前没有图形界面（DISPLAY 为空）。请在虚拟机桌面终端运行，不要用纯 SSH。")
-        return None
-
-    attempts = []
-    chrome_bin = (
-        _which("google-chrome-stable")
-        or _which("google-chrome")
-        or _which("chromium")
-        or _which("chromium-browser")
-    )
-    firefox_bin = _which("firefox") or _which("firefox-esr")
-    if chrome_bin:
-        attempts.append(("Chrome/Chromium", lambda b=chrome_bin: _selenium_try_chrome(b)))
-    attempts.append(("Chrome for Testing", lambda: _selenium_try_chrome(None)))
-    if firefox_bin:
-        attempts.append(("Firefox", lambda b=firefox_bin: _selenium_try_firefox(b)))
-    else:
-        attempts.append(("Firefox", lambda: _selenium_try_firefox(None)))
-
-    last_err = None
-    driver = None
-    used = ""
-    for name, factory in attempts:
-        try:
-            info(f"正在启动 {name} ...")
-            driver = factory()
-            used = name
-            break
-        except Exception as exc:
-            last_err = exc
-            warn(f"{name} 启动失败: {exc}")
-            driver = None
-
-    if driver is None:
-        warn(f"未能启动浏览器: {last_err}")
-        warn("Linux 虚拟机请安装 Firefox 后再试:")
-        warn("  sudo apt install firefox")
-        return None
-
-    info(f"已弹出 {used} 窗口，请在窗口里登录 QOJ（Cloudflare 也在窗口里完成）")
-    info("登录成功后窗口会自动关闭")
-    try:
-        try:
-            driver.set_window_size(1100, 820)
-        except Exception:
-            pass
-        driver.get(site.rstrip("/") + "/")
-        html, url = _wait_html_logged_in(
-            lambda: (driver.page_source, driver.current_url)
-        )
-        ua = driver.execute_script("return navigator.userAgent") or DEFAULT_UA
-        cookie = _cookies_to_header(driver.get_cookies())
-        return cookie, ua, html
-    finally:
-        try:
-            driver.quit()
-        except Exception:
-            pass
-
-
-def _login_playwright(site: str) -> Optional[Tuple[str, str, str]]:
-    try:
-        from playwright.sync_api import sync_playwright
-    except ImportError:
-        return None
-
-    profile = str(xdg_config_dir() / "playwright-profile")
-    Path(profile).mkdir(parents=True, exist_ok=True)
-    info("已弹出浏览器窗口，请在窗口里登录 QOJ（Cloudflare 验证也在窗口里完成）")
-    info("登录成功后窗口会自动关闭")
-    try:
-        with sync_playwright() as p:
-            context = p.chromium.launch_persistent_context(
-                profile,
-                headless=False,
-                viewport={"width": 1100, "height": 800},
-            )
-            page = context.pages[0] if context.pages else context.new_page()
-            page.goto(site.rstrip("/") + "/", wait_until="domcontentloaded")
-            html, url = _wait_html_logged_in(
-                lambda: (page.content(), page.url)
-            )
-            ua = page.evaluate("navigator.userAgent") or DEFAULT_UA
-            cookie = _cookies_to_header(context.cookies())
-            context.close()
-            return cookie, ua, html
-    except Exception as exc:
-        warn(f"Playwright 登录失败: {exc}")
-        return None
-
-
-def _login_webview(site: str) -> Optional[Tuple[str, str, str]]:
-    try:
-        import webview
-    except ImportError:
-        return None
-
-    result: dict = {}
-    storage = xdg_config_dir() / "webview"
-    storage.mkdir(parents=True, exist_ok=True)
-
-    def on_ready():
-        window = webview.windows[0]
-
-        def watcher():
-            try:
-                html, url = _wait_html_logged_in(
-                    lambda: (
-                        window.evaluate_js(
-                            "document.documentElement ? document.documentElement.outerHTML : ''"
-                        )
-                        or "",
-                        window.get_current_url() or "",
-                    )
-                )
-                ua = window.evaluate_js("navigator.userAgent") or DEFAULT_UA
-                cookies = []
-                try:
-                    cookies = window.get_cookies() or []
-                except Exception:
-                    pass
-                result["html"] = html
-                result["url"] = url
-                result["ua"] = ua
-                result["cookie"] = _cookies_to_header(cookies)
-            except SystemExit as exc:
-                result["error"] = str(exc)
-            except Exception as exc:
-                result["error"] = str(exc)
-            try:
-                window.destroy()
-            except Exception:
-                pass
-
-        threading.Thread(target=watcher, daemon=True).start()
-
-    info("已弹出登录窗口，请在窗口里登录 QOJ")
-    info("登录成功后窗口会自动关闭")
-    webview.create_window(
-        "QOJ 登录",
-        site.rstrip("/") + "/",
-        width=1100,
-        height=820,
-    )
-    try:
-        webview.start(
-            on_ready,
-            private_mode=False,
-            storage_path=str(storage),
-        )
-    except TypeError:
-        webview.start(on_ready)
-    if result.get("error") and not result.get("cookie"):
-        warn(result["error"])
-        return None
-    if not result.get("cookie"):
-        return None
-    return result["cookie"], result.get("ua") or DEFAULT_UA, result.get("html") or ""
 
 
 def _free_port() -> int:
@@ -2924,12 +2700,11 @@ def _browser_binaries() -> List[Tuple[str, str]]:
         "/usr/bin/chromium-browser",
     ]
     if os.name == "nt":
-        chrome_paths.extend(
-            str(Path(root) / "Google" / "Chrome" / "Application" / "chrome.exe")
-            for key in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")
-            if (root := os.environ.get(key))
-        )
-    ranked: List[Tuple[int, str, str]] = []
+        win_roots = [root for key in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA") if (root := os.environ.get(key))]
+        chrome_paths.extend(str(Path(root) / "Google" / "Chrome" / "Application" / "chrome.exe") for root in win_roots)
+        chrome_paths.extend(str(Path(root) / "Microsoft" / "Edge" / "Application" / "msedge.exe") for root in win_roots)
+        firefox_paths.extend(str(Path(root) / "Mozilla Firefox" / "firefox.exe") for root in win_roots)
+    ranked_firefox: List[Tuple[int, str, str]] = []
     for path in firefox_paths:
         if not path:
             continue
@@ -2938,17 +2713,22 @@ def _browser_binaries() -> List[Tuple[str, str]]:
             continue
         seen.add(p)
         snap = 1 if "snap" in str(Path(p).resolve()).lower() else 0
-        ranked.append((snap, "firefox", p))
-    ranked.sort()
-    for _, kind, p in ranked:
-        found.append((kind, p))
+        ranked_firefox.append((snap, "firefox", p))
+    ranked_firefox.sort()
+    chromium_found: List[Tuple[str, str]] = []
     for path in chrome_paths:
         if not path:
             continue
         p = str(Path(path))
         if Path(p).exists() and p not in seen:
             seen.add(p)
-            found.append(("chromium", p))
+            chromium_found.append(("chromium", p))
+    if os.name == "nt":
+        found.extend(chromium_found)
+        found.extend((kind, p) for _, kind, p in ranked_firefox)
+    else:
+        found.extend((kind, p) for _, kind, p in ranked_firefox)
+        found.extend(chromium_found)
     return found
 
 
@@ -3732,6 +3512,12 @@ def parse_contest_ref(
     raise AssertionError
 
 
+def _should_copy_self() -> bool:
+    if os.name == "nt" and (os.environ.get("XCPC_CLI_ROOT") or shutil.which("submit")):
+        return False
+    return True
+
+
 def bind_contest(
     raw: str,
     *,
@@ -3795,7 +3581,7 @@ def bind_contest(
     cfg["site"] = site
     cfg["contest"] = data
     save_global(cfg)
-    copied = copy_self_to(dest_dir)
+    copied = copy_self_to(dest_dir) if _should_copy_self() else None
     if template:
         _write_templates(dest_dir, problems.keys())
     if not quiet:
@@ -4964,20 +4750,22 @@ def cmd_watch(args: argparse.Namespace) -> None:
 
 
 def cmd_print(argv: List[str]) -> None:
+    env = os.environ.copy()
+    env.setdefault("XCPC_PRINT_PROG", f"{SUBMIT_CLI} print")
     candidates = [Path(__file__).resolve().parent / "print" / "printfile.py"]
     env_root = os.environ.get("XCPC_CLI_ROOT")
     if env_root:
         candidates.append(Path(env_root) / "print" / "printfile.py")
     for script in candidates:
         if script.is_file():
-            rc = subprocess.call([sys.executable, "-X", "utf8", str(script), *argv])
+            rc = subprocess.call([sys.executable, "-X", "utf8", str(script), *argv], env=env)
             if rc:
                 sys.exit(rc)
             return
     for name in ("printfile", "printfile.exe"):
         exe = shutil.which(name)
         if exe:
-            rc = subprocess.call([exe, *argv])
+            rc = subprocess.call([exe, *argv], env=env)
             if rc:
                 sys.exit(rc)
             return

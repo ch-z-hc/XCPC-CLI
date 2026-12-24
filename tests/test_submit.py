@@ -75,6 +75,28 @@ class RegressionTests(unittest.TestCase):
             ns['main'](['print', 'a.cpp', '-Preview'])
         printer.assert_called_once_with(['a.cpp', '-Preview'])
 
+    def test_should_copy_self_skips_windows_global_install(self):
+        with patch.object(ns['os'], 'name', 'nt'), patch.dict(os.environ, {'XCPC_CLI_ROOT': r'D:\XCPC-CLI'}):
+            self.assertFalse(ns['_should_copy_self']())
+        with patch.object(ns['os'], 'name', 'posix'):
+            self.assertTrue(ns['_should_copy_self']())
+
+    def test_windows_browser_order_prefers_chrome_then_edge_then_firefox(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            chrome = root / 'Google' / 'Chrome' / 'Application' / 'chrome.exe'
+            edge = root / 'Microsoft' / 'Edge' / 'Application' / 'msedge.exe'
+            firefox = root / 'Mozilla Firefox' / 'firefox.exe'
+            for p in (chrome, edge, firefox):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b'MZ')
+            env = {'ProgramFiles': str(root), 'ProgramFiles(x86)': '', 'LOCALAPPDATA': ''}
+            native_path = type(Path('.'))
+            with patch.object(ns['os'], 'name', 'nt'), patch.dict(os.environ, env), patch.dict(g, _which=lambda _name: None, Path=native_path):
+                found = ns['_browser_binaries']()
+            self.assertEqual(found[:3], [('chromium', str(chrome)), ('chromium', str(edge)), ('firefox', str(firefox))])
+
     def test_local_ua_server_ignores_connection_resets(self):
         server, _ = ns['_start_ua_sniffer']()
         try:
