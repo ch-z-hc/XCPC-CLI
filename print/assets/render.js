@@ -26,11 +26,15 @@ function fixMultilineSpans(text) {
 }
 
 function renderCode(raw, extension) {
+    if (raw.endsWith('\n')) raw = raw.slice(0, -1);
     let language = ['cc', 'cxx', 'h', 'hpp', 'hxx'].includes(extension) ? 'cpp' : extension;
     if (!hljs.getLanguage(language)) language = 'cpp';
     const rendered = fixMultilineSpans(hljs.highlight(raw, {language}).value);
-    const rows = rendered.split('\n').map(line => line || '&nbsp;')
-        .map((line, i) => `<tr><td class="line-number">${i + 1}</td><td class="line-text">${line.replace(/(\w{20})/g, '$1&shy;')}</td></tr>`)
+    const lines = rendered.split('\n');
+    const digits = String(lines.length).length;
+    const rows = lines
+        .map((line, i) => `<tr><td class="line-number">${i + 1}</td><td class="line-text">${line || '&nbsp;'}</td></tr>`)
         .join('\n');
+    document.documentElement.style.setProperty('--ln-width', `${Math.max(digits, 2) + 0.8}ch`);
     document.body.innerHTML = `<table class="hljs">${rows}</table>`;
 }

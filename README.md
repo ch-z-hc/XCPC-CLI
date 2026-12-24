@@ -19,7 +19,7 @@ submit print a.cpp --output a.pdf
 
 - **OJ 命令行交题（`submit`）**：支持 [Codeforces](https://codeforces.com)（含 Gym）和 [QOJ](https://qoj.ac)，按文件名前缀自动识别题号（含 `c1` / `c2` 分题），`.cpp` / `.cc` 默认 C++20，`.py` 默认 PyPy3。
 - **登录与状态回读**：支持 Windows Chrome / Edge 与 Linux Firefox 弹窗登录、手动粘贴 Cookie、`submit check` 联网核验、`submit status` / `submit watch`（Codeforces 公开场次优先走官方 API，支持 `--handle`），并兼容 QOJ 新版 `__Host-UOJ*` Cookie 与 Codeforces 提交前表单校验。
-- **代码排版打印（`print` / `printfile` / `submit print`）**：基于 Highlight.js Visual Studio 主题与本地 Chromium 渲染 A4 竖版代码（含行号、文件名与时间戳页眉），经 WSL Ghostscript 转为纯灰度 PDF，再由便携版 SumatraPDF 静默发送到 Windows 打印队列或打开预览。
+- **代码排版打印（`print` / `printfile` / `submit print`）**：基于本地 Highlight.js 与 Chromium 渲染 A4 竖版黑白紧凑代码（8pt / 1.20 行距、细线页眉含文件名/时间戳/页码、淡灰行号与粗体关键字层次），经 WSL Ghostscript 转为纯灰度 PDF，再由便携版 SumatraPDF 静默发送到 Windows 打印队列或打开预览。
 
 ## 安装（Windows）
 

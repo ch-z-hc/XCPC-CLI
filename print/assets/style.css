@@ -1,28 +1,69 @@
-/* VS Code Print line-number/settings CSS and Highlight.js Visual Studio theme.
+/* Compact grayscale-optimized print stylesheet adapted from VS Code Print & Highlight.js.
  * Attribution and licenses: VSCodePrint-LICENSE.md, HighlightJS-LICENSE.
  */
-html, body { tab-size: 4; }
-table { border: none; border-collapse: collapse; }
+* { box-sizing: border-box; }
+html, body {
+    margin: 0;
+    padding: 0;
+    tab-size: 4;
+    background: #fff;
+    color: #111;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+}
+table {
+    width: 100%;
+    border: none;
+    border-collapse: collapse;
+    table-layout: fixed;
+}
+tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
+}
+.hljs, .line-text {
+    font-family: "Maple Mono NF CN", Consolas, monospace;
+    font-size: 8.0pt;
+    line-height: 1.20;
+}
 .line-number {
-    border-right: thin solid silver;
-    padding-right: 0.3em;
+    width: var(--ln-width, 3.2ch);
+    font-family: "Maple Mono NF CN", Consolas, monospace;
+    font-size: 7.2pt;
+    line-height: 1.33;
+    color: #7c7c7c;
+    border-right: 0.6pt solid #c8c8c8;
+    padding: 0 0.55em 0 0;
     text-align: right;
     vertical-align: top;
+    user-select: none;
+    font-variant-numeric: tabular-nums;
 }
-.line-text { padding-left: 0.7em; white-space: pre-wrap; }
-.hljs, .line-number, .line-text {
-    font-family: "Maple Mono NF CN", Consolas, monospace;
-    font-size: 9pt;
+.line-text {
+    padding: 0 0 0 0.75em;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: normal;
 }
-.line-number, .line-text { line-height: 1em; }
-.hljs { background: transparent; color: black; }
-.hljs-comment, .hljs-quote, .hljs-variable { color: #008000; }
-.hljs-keyword, .hljs-selector-tag, .hljs-built_in, .hljs-name, .hljs-tag { color: #00f; }
-.hljs-string, .hljs-title, .hljs-section, .hljs-attribute, .hljs-literal,
-.hljs-template-tag, .hljs-template-variable, .hljs-type, .hljs-addition { color: #a31515; }
-.hljs-deletion, .hljs-selector-attr, .hljs-selector-pseudo, .hljs-meta { color: #2b91af; }
-.hljs-doctag { color: #808080; }
-.hljs-attr { color: #f00; }
-.hljs-symbol, .hljs-bullet, .hljs-link { color: #00b0e8; }
+.hljs { background: transparent; color: #111; }
+.hljs-keyword, .hljs-selector-tag, .hljs-built_in, .hljs-name, .hljs-tag, .hljs-type {
+    color: #000;
+    font-weight: 700;
+}
+.hljs-meta, .hljs-meta .hljs-keyword {
+    color: #303030;
+    font-weight: 600;
+}
+.hljs-comment, .hljs-quote, .hljs-doctag {
+    color: #6a6a6a;
+    font-style: italic;
+}
+.hljs-string, .hljs-literal, .hljs-number {
+    color: #242424;
+}
+.hljs-title, .hljs-section {
+    color: #000;
+    font-weight: 600;
+}
 .hljs-emphasis { font-style: italic; }
-.hljs-strong { font-weight: bold; }
+.hljs-strong { font-weight: 700; }

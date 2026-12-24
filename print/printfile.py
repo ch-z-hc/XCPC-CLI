@@ -94,10 +94,15 @@ def render(source, destination):
     text = read_source(source)
     printed_at = datetime.now(timezone(timedelta(hours=8))).strftime('%Y-%m-%d %H:%M:%S')
     header = (
-        '<div style="font:9px &quot;PingFang Maple&quot;,sans-serif;color:#555;width:100%;'
-        'margin:0 12mm;display:flex;justify-content:space-between;align-items:flex-start">'
-        '<span style="max-width:65%;overflow-wrap:anywhere">' + escape(source.name) + '</span>'
-        '<span style="white-space:nowrap">' + printed_at + '</span></div>'
+        '<div style="font-family:&quot;PingFang Maple&quot;,sans-serif;font-size:8px;color:#555;'
+        'width:100%;margin:0 10mm;padding:0 0 3.5px 0;border-bottom:0.8pt solid #999;'
+        'display:flex;justify-content:space-between;align-items:baseline">'
+        '<span style="font-family:&quot;Maple Mono NF CN&quot;,monospace;font-weight:600;color:#000;'
+        'font-size:8.5px;max-width:58%;overflow-wrap:anywhere">' + escape(source.name) + '</span>'
+        '<span style="white-space:nowrap;color:#555">' + printed_at
+        + '&nbsp;&nbsp;&middot;&nbsp;&nbsp;'
+        '<span style="font-family:&quot;Maple Mono NF CN&quot;,monospace;font-weight:600;color:#111">'
+        '<span class="pageNumber"></span> / <span class="totalPages"></span></span></span></div>'
     )
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='code-print-layout-') as folder:
@@ -114,9 +119,9 @@ def render(source, destination):
                 page.evaluate('({text, extension}) => renderCode(text, extension)',
                               {'text': text, 'extension': source.suffix[1:].lower()})
                 page.evaluate('document.fonts.ready')
-                page.pdf(path=str(raw_pdf), format='A4', scale=0.94, print_background=True,
+                page.pdf(path=str(raw_pdf), format='A4', scale=1.0, print_background=True,
                          display_header_footer=True, header_template=header, footer_template='<span></span>',
-                         margin={'top': '18mm', 'bottom': '12mm', 'left': '12mm', 'right': '12mm'})
+                         margin={'top': '13.5mm', 'bottom': '9mm', 'left': '10mm', 'right': '10mm'})
                 browser.close()
         except PlaywrightError as exc:
             raise RuntimeError(str(exc)) from exc
