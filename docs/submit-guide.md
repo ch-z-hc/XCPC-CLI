@@ -1,115 +1,106 @@
 # 交题使用指南
 
-`submit` 面向算法竞赛的命令行交题流程，支持 Codeforces（含 Gym）与 QOJ。交题和弹出本机浏览器登录仅需 **Python 3.8+** 标准库（弹窗登录需图形界面及 Chrome / Firefox），建议安装 `curl_cffi` 以使用浏览器兼容的 TLS 连接。
+`submit` 支持 Codeforces（含 Gym）和 QOJ。交题脚本可用 Python 3.8+ 标准库运行，安装脚本还会装上 `curl_cffi`。弹窗登录需要图形桌面和浏览器。
 
 ## 安装
 
 ### Windows（PowerShell）
 
-安装 Python 3.12+ 与 Chrome，在仓库根目录运行：
+建议用 Python 3.12+。在仓库根目录运行以下命令，只交题时可加 `-SkipPrintDeps`，需要[打印](print-guide.md)时可加 `-InstallBrowser` 一并安装 Playwright Chromium。
 
 ```powershell
 .\scripts\install.ps1
 ```
 
-脚本会在仓库目录创建统一 `.venv`（安装 `requirements.txt` 与 `print/requirements.txt`），并在 `%USERPROFILE%\.local\bin` 生成 `submit.cmd` 与 `printfile.exe`。将 `%USERPROFILE%\.local\bin` 加入用户 `Path` 后，可在任意比赛目录直接执行 `submit`。
+脚本在仓库内创建 `.venv`，在 `%USERPROFILE%\.local\bin` 写入 `submit.cmd`、`printfile.exe` 和 `xcpc-cli.root`。把这个目录加入用户 `Path`，重新打开终端并运行 `submit --version`。要直接在当前窗口试用，可运行以下命令。
 
-Windows 登录配置保存在 `%APPDATA%\qoj-xcpc\config.json`，Chrome 登录窗口使用位于 `%USERPROFILE%\.local\share\qoj-xcpc\chromium-profile` 的独立浏览器配置。
+```powershell
+$env:Path = "$env:USERPROFILE\.local\bin;$env:Path"
+submit --version
+```
+
+两个启动器都依赖原仓库。移动仓库后重新运行安装脚本。即使跳过打印依赖，安装器也会调用 .NET Framework 的 `csc.exe` 编译打印启动器。
 
 ### Linux / macOS
 
-Debian / Ubuntu 不要使用 `sudo pip`；若目录位于 VirtualBox 共享文件夹中，不要在该目录创建虚拟环境（无法创建 symlink）。
+在仓库根目录运行以下命令。安装脚本只准备交题环境，下面的 `export` 让当前终端能在其他目录调用 `submit`。
 
-```bash
-chmod +x submit scripts/install.sh
+```sh
 ./scripts/install.sh
-python3 submit login
+export PATH="$PWD:$PATH"
+submit --version
 ```
 
-`scripts/install.sh` 会将虚拟环境创建在 `~/.local/share/qoj-xcpc/venv`。无图形界面或未安装浏览器时，可使用 `python3 submit login --manual` 粘贴 Cookie。
+虚拟环境默认放在 `~/.local/share/qoj-xcpc/venv`，可通过 `XDG_DATA_HOME` 或 `QOJ_SUBMIT_VENV` 调整。Debian / Ubuntu 若缺少 `venv`，先安装 `python3-venv`。不需要 `sudo pip`。
 
 ## 1. 选择 OJ 并登录
 
-```powershell
-submit cf            # 或 submit qoj
-submit login
-submit check         # 联网验证登录状态
+```sh
+submit login cf          # QOJ 用 submit login qoj
+submit whoami            # 读取本地账号
+submit check             # 联网验证登录状态
 ```
 
-- Windows 默认依次查找本机 Chrome、Edge 与 Firefox（`ProgramFiles` / `ProgramFiles(x86)` / `LOCALAPPDATA`），Chromium 系列通过 DevTools 获取当前站点的 Cookie 与 User-Agent；Linux 优先复用日常 Firefox 会话。
-- 指定站点登录：`submit login cf` 或 `submit login qoj`。
-- 换账号：在浏览器退出后再执行 `submit login`；`submit logout` 仅清除本地保存的登录状态。
-- QOJ 兼容新版 `__Host-UOJSESSID` / `__Host-UOJREMEMBER` 与旧版 `UOJSESSID` / `uoj_remember_token` Cookie。
-- Codeforces 弹窗登录后会联网校验当前页面是否已显示对应账号，未通过校验不会覆盖本地已有登录配置。
+- Windows 依次查找 Chrome、Edge 和 Firefox。Chrome 和 Edge 使用独立配置目录 `%USERPROFILE%\.local\share\qoj-xcpc\chromium-profile`。Linux 优先尝试复用 Firefox 会话。
+- macOS 默认桌面、无图形界面或找不到浏览器时，运行 `submit login cf --manual` 或 `submit login qoj --manual`，按提示粘贴自己的 Cookie。QOJ 支持新旧两种 Cookie 格式。
+- 换账号时先在浏览器退出，再运行 `submit login`。`submit logout` 清除本地登录记录，日常浏览器可能仍保持登录。
+- `submit check` 等同于 `submit whoami --check`，默认超时 15 秒，可用 `submit check --timeout 30` 调整。
+
+登录配置保存在 Windows 的 `%APPDATA%\qoj-xcpc\config.json` 或 Linux / macOS 的 `~/.config/qoj-xcpc/config.json`（遵循 `XDG_CONFIG_HOME`）。不要分享登录配置或把它和比赛目录里的 `.qoj.json` 提交到 Git。
 
 ## 2. 绑定比赛
 
-使用比赛 UID，或通过 `init` / `contest` 传入完整 URL（Gym 与 `training.qoj.ac` 建议使用完整 URL）：
+每场比赛用一个目录。进入比赛目录，按目标站点选一条命令，把示例编号换成本场编号。
 
-```powershell
-submit cf
-submit 2044                                    # Codeforces 场次
-submit init https://codeforces.com/gym/105505  # Codeforces Gym
-
-submit qoj
-submit 1234                                    # QOJ 场次
-submit init https://training.qoj.ac/contest/1234
+```sh
+submit cf 2044
+submit gym 105505
+submit qoj 1234
 ```
 
-也可一步绑定：`submit cf 2044`。查看当前 OJ：`submit oj`。绑定结果写入当前目录的 `.qoj.json`（Windows 全局安装模式下不再向比赛目录复制多余的 `submit` 副本）。
+也可以用 `submit init` 或 `submit contest` 传完整 URL。不同域名分别登录，例如使用训练站时先运行 `submit login --site https://training.qoj.ac`，再运行 `submit init https://training.qoj.ac/contest/1234`。
+
+- 加上 `--template` 可按题号生成 `a.cpp`、`b.cpp` 等文件，跳过已有文件。用 `submit problems` 查看题目列表。
+- `submit cf` 或 `submit qoj` 选择默认站点，随后可直接用 `submit 2044` 绑定比赛。`submit oj` 只显示默认站点。
+- 绑定时会写入当前目录的 `.qoj.json`，并缓存最近绑定的比赛。交题和查状态时先在当前目录及上级目录查找 `.qoj.json`，找不到时才回退到缓存。仅切换默认站点不会改变已有绑定。
+- Linux / macOS 绑定时还会把脚本复制到比赛目录，覆盖同名的 `submit` 文件。Windows 全局启动器会跳过这一步。
 
 ## 3. 提交与等待评测
 
-```powershell
-submit a.cpp
-submit b.cpp --lang C++23
-submit sol.cpp -p D
-submit -p D -l cpp -y sol.cpp   # 兼容 DOMjudge 选项前置与 --language / 语言简写
-submit a.cpp -y
+```sh
+submit a.cpp --dry-run         # 核对本地识别结果，不提交
+submit a.cpp                   # 确认后提交 A 题
+submit sol.cpp -p D -l cpp23   # 指定 D 题和 C++23
+submit -p D -l cpp sol.cpp     # 选项也可写在文件名前
 ```
 
-- 题号取文件名前缀：`a.cpp` → A，`c.py` → C；Codeforces 的 easy / hard 分题中，`c1.cpp` 交 C1（无 C1 时交 C），`c2.cpp` 同理。
-- `.cpp` / `.cc` 默认 C++20（Codeforces 对应 GNU G++20，不会误选 GNU GCC C），`.py` 默认 PyPy3，可用 `-l` / `--lang` / `--language` 覆盖（兼容 `cpp`、`cpp23`、`c`、`py`、`py3`、`pypy`、`java`、`kt`、`rs` 等简写），选项写在文件名前后均可。
-- 提交前会提示比赛名、题目、文件、语言以及文件是否可能为旧代码；Codeforces 在发送代码前还会校验目标页路径、登录账号、CSRF token 与提交表单，避免误发到首页或登录页。
-- 提交成功后默认自动轮询评测状态（`PENDING`、`JUDGING`、`AC`、`WA`、`TLE` 等），默认最多等待 300 秒；按 Ctrl+C 只停止等待，不取消提交。
+- 默认按文件名前缀识别题号，`a.cpp` 对应 A，`c1.cpp` 优先匹配 C1，缺少 C1 时再匹配 C。用 `-p` 或 `--problem` 指定题号。
+- `.cpp`、`.cc` 优先选 C++20，`.py` 优先选 PyPy3。用 `-l`、`--lang` 或 `--language` 指定语言，支持 `cpp`、`cpp23`、`c`、`py`、`py3`、`pypy`、`java`、`kt`、`rs` 等简写。实际可选语言以提交页为准。
+- 提交前会显示比赛、题目、文件、修改时间和语言。回车确认，输入 `n` 取消。`-y` 跳过确认。QOJ 的 Anna / Bruno 交互题请用网页提交。
+- 默认等待评测最多 300 秒。`--wait 600` 改为 10 分钟，`--no-wait` 跳过等待。等待期间按 Ctrl+C 不会取消已发送的提交。若没确认提交号，先查记录，不要直接重交。
 
-```powershell
-submit a.cpp                 # 提交并等待评测结果
-submit a.cpp --no-wait       # 确认交上去后退出
-submit a.cpp --wait 600      # 最多等待 10 分钟
-submit watch 123456          # 继续跟踪指定提交
-```
+## 4. 查评测结果
 
-## 常用命令
-
-```powershell
-submit oj                      # 查看当前 OJ
-submit qoj                     # 选择 QOJ
-submit cf                      # 选择 Codeforces
-submit problems                # 题目列表
-submit status                  # 自己在本场的全部提交（自动翻页）
-submit status -n 20            # 只显示最近 20 条（-n 0 表示全部）
-submit status --handle alice   # 查询 Codeforces 公开场次指定账号提交
+```sh
+submit status                       # 本场全部可见提交
+submit status -n 20                 # 最近 20 条
+submit watch 123456                 # 跟踪一个提交号
+submit status --handle alice        # Codeforces 公开场次
 submit watch 123456 --handle alice
-submit whoami                  # 立即显示本地账号（不联网）
-submit whoami --check          # 联网验证登录是否有效
-submit check                   # 同 whoami --check
-submit print a.cpp -Preview    # 调用统一仓库内的代码打印模块
 ```
 
-- `status` 按提交号从新到旧输出提交 ID、题号、状态和提交时间四列。普通公开 Codeforces 场次优先使用官方 API（`contest.status`）按用户名回读，时间按本机时区显示，部分得分会显示分数；网页回读则保留网页原始时间（无法解析时显示 `-`）。
-- 登录失效、页面未确认当前账号或抓取失败时会直接报错，不会误报为“没有提交”。
-- `whoami` 默认不联网；`check` / `whoami --check` 才会联网验证（默认 15 秒总预算，可用 `--timeout 30` 调整）。
+`status` 按提交号从新到旧显示 ID、题号、状态和提交时间。普通 Codeforces 公开场次优先用官方 API，时间按本机时区显示，返回分数时一并列出。网页回读保留原时间，无法解析时显示 `-`。`--handle` 只指定查询对象，仍需在本机登录。Gym 不走公开场次 API。
 
-## 注意事项
-
-- QOJ 交互题（Anna / Bruno）请改用网页提交。
-- 登录配置（`%APPDATA%\qoj-xcpc\config.json` 或 `~/.config/qoj-xcpc/config.json`）与比赛配置 `.qoj.json` 均不要提交到 Git。
+用 `submit --help` 查看子命令，`submit a.cpp --help` 查看提交选项。网络错误和提交号未确认等情况见[常见问题](troubleshooting.md)。
 
 ## 开发验证
 
-```powershell
-python -m unittest discover -s tests -p "test_*.py"
+在仓库根目录运行以下离线测试。测试使用模拟页面和网络，不向 OJ 交题或向打印机发送任务。
+
+```sh
+python -X utf8 -m unittest discover -s tests -p "test_*.py"
 ```
 
-回归测试使用模拟页面与网络，不会向 OJ 发送真实提交，也不会向打印机发送任务。
+## 上游说明
+
+`submit` 和 `tests/test_submit.py` 衍生自 Junlin Ye 的 [ushg8877/qoj-submit](https://github.com/ushg8877/qoj-submit)（基线提交 `652b344`）。QOJ 的 `__Host-UOJSESSID` 和 `__Host-UOJREMEMBER` 兼容处理参考了 `nuo0930` 的 [PR #1](https://github.com/ushg8877/qoj-submit/pull/1) 和 [PR #2](https://github.com/ushg8877/qoj-submit/pull/2)。引入时上游未附带开源许可证文件，原代码版权归原作者所有。
