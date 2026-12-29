@@ -84,7 +84,7 @@ _maybe_reexec_venv()
 
 
 def _curl_cffi_install_hint() -> str:
-    installer = r"scripts\install.ps1" if os.name == "nt" else "./scripts/install.sh"
+    installer = r".\scripts\install.ps1" if os.name == "nt" else "./scripts/install.sh"
     return (
         f"  {sys.executable} -m pip install -U curl_cffi\n"
         f"或到仓库目录重新运行: {installer}"
@@ -718,7 +718,7 @@ class Client:
         if proxy:
             pp = urlparse(proxy if "://" in proxy else "http://" + proxy)
             if pp.scheme != "http" or not pp.hostname:
-                raise OSError("此代理需要 curl_cffi，请运行 ./install.sh 更新依赖")
+                raise OSError("此代理需要 curl_cffi。\n" + _curl_cffi_install_hint())
             endpoint, endpoint_port = pp.hostname, pp.port or 80
             if pp.username is not None:
                 auth = unquote(pp.username) + ":" + unquote(pp.password or "")
@@ -4832,21 +4832,20 @@ def cmd_print(argv: List[str]) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    preview = f"\n  {SUBMIT_PYTHON_CLI} print a.cpp -Preview" if os.name == "nt" else ""
     p = argparse.ArgumentParser(
         prog="submit",
-        description=f"QOJ / Codeforces 命令行提交与代码打印: {SUBMIT_CLI} a.cpp",
+        description="在终端向 Codeforces（含 Gym）或 QOJ 交题，查询评测结果。",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=f"""例子:
-  {SUBMIT_PYTHON_CLI} login
+        epilog=f"""以 Codeforces 为例
   {SUBMIT_PYTHON_CLI} login cf
-  {SUBMIT_PYTHON_CLI} check
-  {SUBMIT_PYTHON_CLI} qoj
-  {SUBMIT_PYTHON_CLI} cf
-  {SUBMIT_PYTHON_CLI} 1234
-  {SUBMIT_PYTHON_CLI} 2044
+  {SUBMIT_PYTHON_CLI} cf 2044
+  {SUBMIT_PYTHON_CLI} a.cpp --dry-run
   {SUBMIT_PYTHON_CLI} a.cpp
-  {SUBMIT_PYTHON_CLI} status
-  {SUBMIT_PYTHON_CLI} print a.cpp -Preview
+  {SUBMIT_PYTHON_CLI} status{preview}
+
+绑定 Gym 用 {SUBMIT_PYTHON_CLI} gym 105505，绑定 QOJ 用 {SUBMIT_PYTHON_CLI} qoj 1234。
+查看交题选项请运行 {SUBMIT_PYTHON_CLI} a.cpp --help。
 """,
     )
     p.add_argument("--debug", action="store_true", help="打印 HTTP 请求")
@@ -4855,7 +4854,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     pl = sub.add_parser("login", help="弹出登录窗口（推荐）")
     pl.add_argument("oj", nargs="?", default=None, help="qoj 或 cf，默认当前选择的 OJ")
-    pl.add_argument("--site", default=None, help="OJ 地址，默认 https://qoj.ac")
+    pl.add_argument("--site", default=None, help="指定登录站点，默认使用当前 OJ")
     pl.add_argument("--cookie", default=None, help="Cookie 字符串")
     pl.add_argument("--cookie-file", default=None, help="包含 Cookie 的文件")
     pl.add_argument("--user-agent", default=None, help="浏览器 User-Agent")
@@ -4886,10 +4885,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     pw = sub.add_parser("watch", help="跟踪一次提交")
     pw.add_argument("id", help="提交号")
-    pw.add_argument("--wait", type=int, default=300)
+    pw.add_argument("--wait", type=int, default=300, help="等待评测的最长时间，默认 %(default)s 秒")
     pw.add_argument("--handle", help="Codeforces 公开记录的用户名（不用于登录）")
 
-    sub.add_parser("print", help="排版打印代码或导出 PDF")
+    sub.add_parser("print", help="在 Windows 上打印、预览代码或导出 PDF")
 
     return p
 
@@ -4921,8 +4920,8 @@ def _build_submit_parser() -> argparse.ArgumentParser:
     sp.add_argument("-c", "--contest", default=None, help="比赛 UID")
     sp.add_argument("-y", "--yes", action="store_true", help="不询问，直接提交")
     sp.add_argument("-n", "--no-wait", action="store_true", help="提交后不等待结果")
-    sp.add_argument("--wait", type=int, default=300)
-    sp.add_argument("--dry-run", action="store_true")
+    sp.add_argument("--wait", type=int, default=300, help="等待评测的最长时间，默认 %(default)s 秒")
+    sp.add_argument("--dry-run", action="store_true", help="核对比赛、题号、文件和语言，不发送代码")
     return sp
 
 
@@ -4981,7 +4980,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         return
 
     if argv[0] in ("cf", "codeforces", "gym", "qoj"):
-        alias = "gym" if argv[0] == "gym" else ("cf" if argv[0] in ("cf", "codeforces") else "qoj")
+        alias = "qoj" if argv[0] == "qoj" else "cf"
         kind = "gym" if argv[0] == "gym" else "contest"
         rest = argv[1:]
         if not rest:

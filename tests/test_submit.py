@@ -75,6 +75,27 @@ class RegressionTests(unittest.TestCase):
             ns['main'](['print', 'a.cpp', '-Preview'])
         printer.assert_called_once_with(['a.cpp', '-Preview'])
 
+    def test_help_points_to_submission_options_and_windows_printing(self):
+        for platform in ('nt', 'posix'):
+            with self.subTest(platform=platform), patch.object(ns['os'], 'name', platform):
+                help_text = ns['build_parser']().format_help()
+                self.assertIn('a.cpp --help', help_text)
+                self.assertIn('Windows', help_text)
+                self.assertEqual('print a.cpp -Preview' in help_text, platform == 'nt')
+        usage = ns['_build_submit_parser']().format_help()
+        self.assertIn('300 秒', usage)
+        self.assertIn('不发送代码', usage)
+
+    def test_contest_shortcuts_select_site_and_kind(self):
+        for alias, site, kind in [('gym', ns['CF_SITE'], 'gym'),
+                                  ('cf', ns['CF_SITE'], 'contest'),
+                                  ('codeforces', ns['CF_SITE'], 'contest'),
+                                  ('qoj', ns['DEFAULT_SITE'], 'contest')]:
+            with self.subTest(alias=alias), patch.dict(g, bind_contest=Mock()):
+                ns['main']([alias, '105505'])
+                g['bind_contest'].assert_called_once_with(
+                    '105505', site=site, kind=kind, template=False, debug=False)
+
     def test_domjudge_style_options_before_filename(self):
         cases = [
             (['-p', 'D', 'sol.cpp'], {'file': 'sol.cpp', 'problem': 'D', 'lang': None, 'yes': False}),
@@ -439,8 +460,11 @@ class TransportTests(unittest.TestCase):
     def test_socks_not_silently_bypassed(self):
         client = ns['Client']('https://qoj.ac')
         with patch.dict(g, getproxies=lambda: {'all': 'socks5://localhost:7890'}, proxy_bypass=lambda host: False):
-            with self.assertRaises(OSError):
-                client._connection(ns['urlparse']('https://qoj.ac'), 5)
+            for platform, script in [('nt', r'.\scripts\install.ps1'), ('posix', './scripts/install.sh')]:
+                with self.subTest(platform=platform), patch.object(ns['os'], 'name', platform):
+                    with self.assertRaises(OSError) as error:
+                        client._connection(ns['urlparse']('https://qoj.ac'), 5)
+                    self.assertIn(script, str(error.exception))
 
     def test_curl_type_error_never_replays_post(self):
         client = ns['Client']('https://qoj.ac'); session = Mock()
