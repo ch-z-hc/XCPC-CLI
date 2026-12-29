@@ -4,14 +4,9 @@
 
 [安装与登录](docs/submit-guide.md#安装) · [配置打印](docs/print-guide.md) · [常见问题](docs/troubleshooting.md)
 
-<picture>
-  <source media="(max-width: 960px)" srcset="docs/showcase-mobile.png">
-  <img src="docs/showcase.png" alt="XCPC-CLI 命令示例。选择 Codeforces 比赛，查看提交状态，另将 sum.cpp 排版为灰度 PDF。">
-</picture>
-
 ## 交题
 
-安装后，在存放 `a.cpp` 的目录里绑定比赛。以 Codeforces 比赛 2044 为例，`a.cpp` 对应 A 题。
+以 Codeforces 比赛 2044 为例，在比赛目录里运行以下命令。`a.cpp` 对应 A 题，最后一条命令只预演提交。
 
 ```sh
 submit login cf
@@ -19,16 +14,18 @@ submit cf 2044
 submit a.cpp --dry-run
 ```
 
-核对比赛、题号和语言后，运行 `submit a.cpp` 确认提交并等待评测。用 `submit status` 查看本场记录。换到 QOJ 时，先运行 `submit login qoj`，再用 `submit qoj 1234` 绑定相应场次。
+核对比赛、题号和语言后，运行 `submit a.cpp` 确认提交并等待评测。用 `submit status` 查看本场记录。
 
-## 预览与导出
+Gym 用 `submit gym 105505`。QOJ 先运行 `submit login qoj`，再用 `submit qoj 1234`。将示例编号换成[本场比赛的编号](docs/submit-guide.md#2-绑定比赛)。
+
+## 预览与导出（Windows）
 
 ```powershell
 submit print a.cpp -Preview
 submit print a.cpp --output a.pdf
 ```
 
-这两条命令都不会打印。要发送到 Windows 默认打印机，运行 `submit print a.cpp`。
+预览和导出都不会发送打印任务。要直接打印，运行 `submit print a.cpp`。
 
 ## 来源与许可
 
